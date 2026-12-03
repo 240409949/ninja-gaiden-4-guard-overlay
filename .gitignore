@@ -1,0 +1,36 @@
+# build output
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# tool caches / generated indexes
+tools/xref.pkl
+tools/strmap.txt
+tools/game_path.txt
+logs/
+guard_addr.txt
+hud_config.json
+hud_config.json.bak
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# scratch
+_f*.png
+_pw.png
+_sheet.png
+_sanitize.py
+build.log
