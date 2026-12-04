@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""gv_trace.py — 高频追踪 player+0x8190（格挡值候选）。只读，零风险。
+"""gv_trace.py — high-rate tracer for player+0x8190. Read-only.
 
-设计要点（针对上一版 6Hz 采样太低的问题）：
-  * 一次 ReadProcessMemory 读 [player+0x6C90, +0x1600) 共 5.5KB
-    一个 syscall 同时拿到 0x6C98 / 0x8190 / 0x8194，采样率可达 1kHz+
-  * 一旦 0x8190 变化，立刻把整块 5.5KB 与上一帧差分，
-    打印同一瞬间还有哪些字段在动 —— 用来找上限字段/格挡状态位
-  * 变化写 CSV，事后可分析
+  * One ReadProcessMemory per sample covers [player+0x6C90, +0x1600), 5.5 KB,
+    so 0x6C98 / 0x8190 / 0x8194 all arrive in a single syscall (1 kHz+)
+  * Whenever 0x8190 changes, the whole block is diffed against the previous
+    frame and every other field that moved at the same instant is printed
+  * Changes are appended to a CSV for later analysis
 
 用法:
   python gv_trace.py --secs 25

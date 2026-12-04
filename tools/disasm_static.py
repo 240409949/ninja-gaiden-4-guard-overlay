@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""disasm_static.py — 纯静态反汇编（只读 exe 文件，不碰进程，零风险）
+"""disasm_static.py — static disassembly of a PE file (read-only, no process).
 
-比 self_disasm.py 强的地方：
-  1. 不需要游戏运行（直接读文件 + PE 解析）
-  2. 自动还原 rip 相对寻址的常量：vsubss xmm0,xmm0,[rip+X] 会打印出 X 处的 float 值
-     —— 这是判断"某字段每帧减多少"的唯一可靠办法
-  3. 能自动找函数起点（向前扫 CC 填充）
+Features:
+  1. Works without the game running (file + PE parsing only)
+  2. Resolves rip-relative constants: `vsubss xmm0,xmm0,[rip+X]` also prints
+     the float stored at X
+  3. Finds function starts by scanning backwards for CC padding
 
 用法：
   python disasm_static.py --func 0x5D1D00          # 反汇编整个函数

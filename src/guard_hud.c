@@ -1,36 +1,21 @@
 /* ============================================================================
- * guard_hud.c — 忍龙4「还能挡几次」实时 HUD（原生版 v3.0，无需 Python）
- * ----------------------------------------------------------------------------
- * 字段来源（静态反汇编 exe + 实测确认，2026-12-03）
+ * guard_hud.c — Ninja Gaiden 4 guard counter HUD
  *
- *   player+0x8190  int    格挡消耗值 GV   0 = 满(9次)   900 = 耗尽
- *   player+0x8194  float  距下次 GV 变化的倒计时（帧，60fps）
- *   player+0x5F34  float  崩防恢复进度 0..1
- *   player+0x5F38  float  崩防恢复前剩余等待帧
- *   player+0x5F3C  float  崩防填充速率（每帧增量）
- *   player+0x6C98  float  崩防判定冷却计时器
+ * Reads the player object (read-only) and renders "how many blocks left"
+ * in a layered, always-on-top window.
  *
- *   还能挡几次 = (900 - GV) / 100
+ *   player+0x8190  int32   guard value   0 = full (9 blocks), 900 = empty
+ *   player+0x8194  float   frames until the value next changes
+ *   player+0x5F34  float   guard-down recovery progress, 0..1
+ *   player+0x5F38  float   frames left before recovery starts
+ *   player+0x5F3C  float   guard-down fill rate per frame
+ *   player+0x6C98  float   guard-down cooldown timer
  *
- * 行为模型（来自 exe+0x55935E / 0x559511 / 0x561F80 反汇编）
- *   普通格挡      GV += 100（弱攻击 50，强攻击 ×1.5 = 150），0x8194 = 180 帧
- *   GV 达阈值再挡  GV -= 200 并钳到 0 → 进入崩防
- *   自动恢复      每 120 帧 GV -= 100，钳到 0
- *   按住防御中    0x8194 倒计时被冻结（call 0xa1e60(rsi,0x15) 为真时跳过递减）
+ *   blocks left = (900 - gv) / 100
  *
- * 编译（VS2015 x64，见 build.bat）
- *   cl /nologo /O2 /MT /EHsc /DUNICODE /D_UNICODE guard_hud.c /TP
- *      /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib gdiplus.lib shell32.lib
- *      /OUT:NG4GuardHUD.exe
- *
- * 用法
- *   NG4GuardHUD.exe             启动
- *   NG4GuardHUD.exe --demo      不连游戏，合成数据看界面
- *   NG4GuardHUD.exe --log       额外记录 CSV 到 logs\
- *
- * 操作
- *   左键拖动      F7 鼠标穿透开关      F8 重新定位玩家      F9 退出
- *   （窗口有焦点时 ESC 也能退出）
+ * build : build.bat (MSVC x64)
+ * usage : NG4GuardHUD.exe [--demo] [--log] [--target <exe>]
+ * keys  : drag to move / F7 click-through / F8 rescan / F9 quit
  * ==========================================================================*/
 
 #define WIN32_LEAN_AND_MEAN

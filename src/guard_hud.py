@@ -1,28 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""guard_hud.py — 忍龙4「还能挡几次」实时显示  v2.0
+"""guard_hud.py — Ninja Gaiden 4 guard counter HUD (tkinter reference build)
 
-字段（2026-12-03 静态 + 实测确认）
---------------------------------
-player+0x8190  int    格挡消耗累计值 GV，单位 100 = 一次普通格挡，上限 900
-player+0x8194  float  距离下一次 GV 变化的倒计时（帧，60fps）
-player+0x5F34  float  崩防恢复进度 0..1（0=刚开始，1=可操作）
-player+0x5F38  float  崩防恢复前的等待剩余帧数
-player+0x5F3C  float  崩防恢复填充速率 = 1/(TIMER×60)
-player+0x6C98  float  格挡事件短计时器（每次格挡跳到 ~9~10）
+Reads the player object (read-only):
 
-  还能挡几次 = (900 − GV) / 100
+  +0x8190  int32   guard value, 0 = full (9 blocks), 900 = empty
+  +0x8194  float   frames until the value next changes
+  +0x5F34  float   guard-down recovery progress, 0..1
+  +0x5F38  float   frames left before recovery starts
+  +0x5F3C  float   guard-down fill rate per frame
+  +0x6C98  float   guard-down cooldown timer
 
-崩防恢复总时长 = EXCEPTIONAL_GUARD_DOWN_RECOVERY_WAIT + ..._TIMER（秒）
-  由 exe+0x1BDBC0 写入 0x5F38 / 0x5F3C，由 exe+0x136C3E 每帧推进
+  blocks left = (900 - gv) / 100
 
-用法
-----
-  python guard_hud.py                 # 启动
-  python guard_hud.py --console       # 只在终端打印
-  python guard_hud.py --max 900       # 改上限
+usage:
+  python guard_hud.py                 # overlay
+  python guard_hud.py --console       # terminal output only
+  python guard_hud.py --demo          # synthetic data, no game needed
+  python guard_hud.py --max 900       # override the cap
 
-  左键拖动；F7 切换鼠标穿透；ESC 退出
+keys: drag to move, F7 click-through, ESC quit
 """
 import os
 import sys
