@@ -49,6 +49,10 @@ using namespace Gdiplus;
 #define HOTKEY_CT    1
 #define HOTKEY_REGRAB 2
 #define HOTKEY_QUIT  3
+#define HOTKEY_FREEZE 4
+#define HOTKEY_RESET  5
+#define HOTKEY_TOP    6
+#define HOTKEY_MARK   7
 #define TIMER_TICK   1
 #define TIMER_SLOW   2
 
@@ -143,6 +147,13 @@ static State g_st;
 /* 日志 */
 static FILE *g_log = NULL;
 
+/* 调试写入（--debug） */
+static int      g_debug    = 0;
+static int      g_freeze   = 0;
+static int      g_freezeGv = 0;
+static int      g_topmost  = 1;
+static uint64_t g_lastTopmost = 0;
+
 /* 提示行 */
 static wchar_t g_hint[96] = L"";
 
@@ -210,6 +221,12 @@ static int rpm(HANDLE h, uint64_t addr, void *out, SIZE_T n) {
     return got == n;
 }
 
+/* 只在 --debug 下用；默认构建不申请写权限 */
+static int wpm(HANDLE h, uint64_t addr, const void *in, SIZE_T n) {
+    SIZE_T put = 0;
+    return WriteProcessMemory(h, (LPVOID)(uintptr_t)addr, in, n, &put) && put == n;
+}
+
 static float fin(float v, float d) {
     if (!(v == v)) return d;                 /* NaN */
     if (v > 1e30f || v < -1e30f) return d;   /* inf */
@@ -228,8 +245,9 @@ static HANDLE find_proc(DWORD *out_pid) {
         do {
             if (_wcsicmp(pe.szExeFile, g_target) == 0) {
                 *out_pid = pe.th32ProcessID;
-                h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-                                FALSE, *out_pid);
+                DWORD rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+                if (g_debug) rights |= PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
+                h = OpenProcess(rights, FALSE, *out_pid);
                 break;
             }
         } while (Process32NextW(snap, &pe));
@@ -656,14 +674,15 @@ static void draw_frame(void) {
                  c, StringAlignmentNear, StringAlignmentCenter);
     }
 
-    /* ---- 版本 / 穿透标记 ---- */
+    /* ---- 版本 / 状态标记 ---- */
     {
         wchar_t s[24];
-        if (g_click_through) _snwprintf(s, 24, L"v%s *", APP_VER);
-        else                 _snwprintf(s, 24, L"v%s", APP_VER);
+        if (g_freeze)          _snwprintf(s, 24, L"冻结 v%s", APP_VER);
+        else if (g_click_through) _snwprintf(s, 24, L"v%s *", APP_VER);
+        else                   _snwprintf(s, 24, L"v%s", APP_VER);
         s[23] = 0;
-        draw_str(g, s, f_ver, RectF(W - PAD - 60.0f, 123.0f, 60.0f, 16.0f),
-                 C_DIM, StringAlignmentFar, StringAlignmentCenter);
+        draw_str(g, s, f_ver, RectF(W - PAD - 76.0f, 123.0f, 76.0f, 16.0f),
+                 g_freeze ? C_DANGER : C_DIM, StringAlignmentFar, StringAlignmentCenter);
     }
 }
 
@@ -715,6 +734,13 @@ static void drop_process(void) {
 
 static void tick(void) {
     DWORD now = GetTickCount();
+
+    /* 有些游戏（尤其无边框全屏）会把自己的窗口重新抬到最上层，定期重申一次 */
+    if (g_topmost && now - g_lastTopmost > 2000) {
+        g_lastTopmost = now;
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
 
     if (g_demo) {
         int gv; float wait, prog, gdw, gdr, t98;
@@ -804,6 +830,11 @@ static void tick(void) {
     if (gv >= -100 && gv <= g_st.max + g_st.unit) {
         g_baseLostSince = 0;
         wcscpy(g_hint, L"");
+        if (g_freeze && g_debug) {
+            int32_t f = g_freezeGv;
+            wpm(g_hProc, g_readAddr + O_GV, &f, 4);
+            gv = g_freezeGv;
+        }
         st_update(gv, wait, prog, gdw, gdr, t98, now);
         if (g_log) {
             fprintf(g_log, "%lu,%d,%.2f,%.4f,%.2f,%.6f,%d\n",
@@ -859,6 +890,44 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             render();
         } else if (wp == HOTKEY_QUIT) {
             DestroyWindow(h);
+        } else if (wp == HOTKEY_FREEZE) {
+            if (!g_debug) {
+                st_fire(L"冻结需要 --debug 启动", GetTickCount(), 1400);
+            } else if (g_freeze) {
+                g_freeze = 0;
+                st_fire(L"解除冻结", GetTickCount(), 1200);
+            } else if (g_st.have) {
+                g_freeze   = 1;
+                g_freezeGv = g_st.gv;
+                _snwprintf(g_hint, 96, L"GV 冻结在 %d", g_freezeGv);
+                g_hint[95] = 0;
+            }
+            render();
+        } else if (wp == HOTKEY_RESET) {
+            if (!g_debug) {
+                st_fire(L"写入需要 --debug 启动", GetTickCount(), 1400);
+            } else if (g_readAddr) {
+                int32_t zero = 0;
+                wpm(g_hProc, g_readAddr + O_GV, &zero, 4);
+                st_fire(L"GV 已归零", GetTickCount(), 1200);
+            }
+            render();
+        } else if (wp == HOTKEY_TOP) {
+            g_topmost = !g_topmost;
+            SetWindowPos(h, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            st_fire(g_topmost ? L"置顶开" : L"置顶关", GetTickCount(), 900);
+            render();
+        } else if (wp == HOTKEY_MARK) {
+            if (g_log) {
+                fprintf(g_log, "#MARK,%lu,%d\n",
+                        (unsigned long)GetTickCount(), g_st.have ? g_st.gv : -1);
+                fflush(g_log);
+                st_fire(L"已打标记", GetTickCount(), 900);
+            } else {
+                st_fire(L"标记需要 --log", GetTickCount(), 1200);
+            }
+            render();
         }
         return 0;
 
@@ -893,6 +962,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_ESCAPE) DestroyWindow(h);
         else if (wp == VK_F7) SendMessageW(h, WM_HOTKEY, HOTKEY_CT, 0);
         else if (wp == VK_F8) SendMessageW(h, WM_HOTKEY, HOTKEY_REGRAB, 0);
+        else if (wp == VK_F5) SendMessageW(h, WM_HOTKEY, HOTKEY_FREEZE, 0);
+        else if (wp == VK_F6) SendMessageW(h, WM_HOTKEY, HOTKEY_RESET, 0);
+        else if (wp == VK_F10) SendMessageW(h, WM_HOTKEY, HOTKEY_TOP, 0);
+        else if (wp == VK_F4) SendMessageW(h, WM_HOTKEY, HOTKEY_MARK, 0);
         return 0;
 
     case WM_DESTROY:
@@ -975,6 +1048,7 @@ static void parse_args(void) {
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--demo") == 0) g_demo = 1;
         else if (_wcsicmp(argv[i], L"--log") == 0) g_want_log = 1;
+        else if (_wcsicmp(argv[i], L"--debug") == 0) g_debug = 1;
         else if (_wcsicmp(argv[i], L"--target") == 0 && i + 1 < argc) {
             wcsncpy(g_target, argv[++i], 79);
             g_target[79] = 0;
@@ -1009,6 +1083,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     RegisterHotKey(g_hwnd, HOTKEY_CT,     MOD_NOREPEAT, VK_F7);
     RegisterHotKey(g_hwnd, HOTKEY_REGRAB, MOD_NOREPEAT, VK_F8);
     RegisterHotKey(g_hwnd, HOTKEY_QUIT,   MOD_NOREPEAT, VK_F9);
+    RegisterHotKey(g_hwnd, HOTKEY_FREEZE, MOD_NOREPEAT, VK_F5);
+    RegisterHotKey(g_hwnd, HOTKEY_RESET,  MOD_NOREPEAT, VK_F6);
+    RegisterHotKey(g_hwnd, HOTKEY_TOP,    MOD_NOREPEAT, VK_F10);
+    RegisterHotKey(g_hwnd, HOTKEY_MARK,   MOD_NOREPEAT, VK_F4);
 
     if (g_demo) {
         g_demoT0 = GetTickCount();
@@ -1031,6 +1109,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     UnregisterHotKey(g_hwnd, HOTKEY_CT);
     UnregisterHotKey(g_hwnd, HOTKEY_REGRAB);
     UnregisterHotKey(g_hwnd, HOTKEY_QUIT);
+    UnregisterHotKey(g_hwnd, HOTKEY_FREEZE);
+    UnregisterHotKey(g_hwnd, HOTKEY_RESET);
+    UnregisterHotKey(g_hwnd, HOTKEY_TOP);
+    UnregisterHotKey(g_hwnd, HOTKEY_MARK);
 
     save_cfg();
     if (g_log) fclose(g_log);
