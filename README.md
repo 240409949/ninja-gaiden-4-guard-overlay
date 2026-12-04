@@ -4,6 +4,8 @@
 
 > Win32 overlay for *Ninja Gaiden 4* that shows the hidden guard gauge as remaining blocks.
 
+[![build](https://github.com/240409949/ninja-gaiden-4-guard-overlay/actions/workflows/build.yml/badge.svg)](https://github.com/240409949/ninja-gaiden-4-guard-overlay/actions/workflows/build.yml)
+
 ![预览](assets/preview.png)
 
 ## 下载
