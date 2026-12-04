@@ -6,6 +6,12 @@ rem  Sets INCLUDE/LIB directly (no vcvarsall, no reg.exe needed).
 rem ============================================================
 setlocal enabledelayedexpansion
 
+rem ---- already inside a configured toolchain (CI, VS developer prompt) ----
+if defined INCLUDE if defined LIB (
+    where cl >nul 2>&1
+    if not errorlevel 1 goto :build
+)
+
 rem ---- locate MSVC (edit the list if yours is elsewhere) ----
 set "VCDIR="
 for %%v in (
@@ -33,6 +39,7 @@ set "PATH=%VCDIR%\bin\amd64;%PATH%"
 set "INCLUDE=%VCDIR%\include;%SDKINC%\%SDKVER%\ucrt;%SDKINC%\%SDKVER%\shared;%SDKINC%\%SDKVER%\um"
 set "LIB=%VCDIR%\lib\amd64;%SDKLIB%\%SDKVER%\ucrt\x64;%SDKLIB%\%SDKVER%\um\x64"
 
+:build
 cd /d "%~dp0"
 
 cl /nologo /O2 /MT /EHsc /DUNICODE /D_UNICODE /W3 /utf-8 src\guard_hud.c /TP ^
@@ -42,7 +49,7 @@ if errorlevel 1 goto :badbuild
 
 del /q src\guard_hud.obj >nul 2>&1
 echo.
-echo [OK] NG4GuardHUD.exe  (SDK %SDKVER%)
+if defined SDKVER (echo [OK] NG4GuardHUD.exe  ^(SDK %SDKVER%^)) else (echo [OK] NG4GuardHUD.exe)
 exit /b 0
 
 :novc

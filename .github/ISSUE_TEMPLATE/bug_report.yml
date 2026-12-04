@@ -1,0 +1,46 @@
+name: 问题反馈
+description: 面板显示不对、闪退、或者定位不到玩家对象
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先确认：游戏已经**加载进关卡**（标题界面没有玩家对象），并且是按 Release 里的说明启动的。
+
+  - type: input
+    id: version
+    attributes:
+      label: HUD 版本
+      description: Release 页面上显示的标签
+      placeholder: v1.0.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 面板显示什么，游戏里实际发生了什么
+      placeholder: 面板一直显示「正在定位玩家…」，游戏里已经读档进关卡了。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 启动游戏，读取存档
+        2. 双击 NG4GuardHUD.exe
+        3. 连续格挡三次
+    validations:
+      required: false
+
+  - type: input
+    id: os
+    attributes:
+      label: 系统
+      placeholder: Windows 11 23H2
+    validations:
+      required: false
