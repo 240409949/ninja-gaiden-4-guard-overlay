@@ -124,12 +124,6 @@ static uint64_t g_readAddr = 0;
 static unsigned char g_blk[SPAN];
 
 /* 扫描线程 */
-static volatile LONG64 g_scan_base = 0;
-static volatile LONG   g_scan_state = 0;   /* 0 空闲 1 运行 2 成功 3 失败 */
-static volatile LONG   g_scan_pct = 0;
-static volatile LONG   g_scan_stop = 0;
-static HANDLE          g_scanThread = NULL;
-static DWORD           g_lastScanStart = 0;
 static DWORD           g_baseLostSince = 0;
 
 /* 状态机 */
@@ -247,8 +241,8 @@ static HANDLE find_proc(DWORD *out_pid) {
         do {
             if (_wcsicmp(pe.szExeFile, g_target) == 0) {
                 *out_pid = pe.th32ProcessID;
-                DWORD rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-                if (g_debug) rights |= PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
+                DWORD rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+                               PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
                 h = OpenProcess(rights, FALSE, *out_pid);
                 break;
             }
@@ -272,138 +266,184 @@ static int prot_readable(DWORD prot) {
     return 0;
 }
 
-/* 签名扫描线程：找 +0xB90 == +0xB94 ∈[0.5,1.5] 的玩家对象 */
-static unsigned __stdcall scan_thread(void *arg) {
-    HANDLE h = (HANDLE)arg;
-    const uint64_t MINA = 0x10000ULL;
-    const uint64_t MAXA = 0x00007FFFFFFFFFFFULL;
-    const SIZE_T   CH   = 0x200000;   /* 2MB，减少 ReadProcessMemory 次数 */
+/* ------------------------------------------------------- 钩子定位玩家
+ *
+ * 为什么不用内存扫描：
+ *   b90==b94 这个锚点在 11 GB 里命中 97 万，加"偏移 0 指向映像"过滤后仍有
+ *   1500~3500 个空壳对象能通过全部字段检查，取第一个必错。只有钩子能确定。
+ *
+ * 钩子点 exe+0x555B1E：vmovss xmm0,[rcx+0xBB34]，按住防御时 60 次/秒，
+ * rcx 就是玩家对象。原始 13 字节 = 该指令(8) + vxorps(5)，正好放
+ * jmp rel32 + 8 个 NOP。
+ *
+ * 挂/还原都走：NtSuspendProcess → VirtualProtectEx → WriteProcessMemory
+ *             → 恢复保护 → FlushInstructionCache → NtResumeProcess
+ * 最多等 5 秒就还原，不长期占用代码段。
+ */
 
-    BYTE *buf = (BYTE *)VirtualAlloc(NULL, CH, MEM_COMMIT, PAGE_READWRITE);
-    BYTE *buf2 = (BYTE *)VirtualAlloc(NULL, SPAN, MEM_COMMIT, PAGE_READWRITE);
-    if (!buf || !buf2) {
-        if (buf) VirtualFree(buf, 0, MEM_RELEASE);
-        if (buf2) VirtualFree(buf2, 0, MEM_RELEASE);
-        g_scan_state = 3;
-        return 0;
-    }
+#define HOOK_RVA      0x555B1E
+#define HOOK_LEN      13
+#define HOOK_WAIT_MS  5000
+#define HOOK_RETRY_MS 3000
 
-    uint64_t addr = MINA;
-    int found = 0;
-    MEMORY_BASIC_INFORMATION mbi;
+static const BYTE HOOK_ORIG[HOOK_LEN] = {
+    0xC5,0xFA,0x10,0x81,0x34,0xBB,0x00,0x00,   /* vmovss xmm0,[rcx+0xBB34] */
+    0xC4,0x41,0x20,0x57,0xDB                  /* vxorps xmm11,xmm11,xmm11 */
+};
 
-    while (addr < MAXA) {
-        if (InterlockedCompareExchange(&g_scan_stop, 0, 0)) break;
-        if (!VirtualQueryEx(h, (LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi))) break;
+static void *g_cave        = NULL;
+static DWORD g_hookDeadline = 0;
+static DWORD g_hookRetryAt  = 0;
+static int   g_hookArmed    = 0;
 
-        uint64_t b  = (uint64_t)(uintptr_t)mbi.BaseAddress;
-        uint64_t sz = (uint64_t)mbi.RegionSize;
-        if (sz == 0) break;
-        uint64_t nxt = b + sz;
+static int  addr_looks_valid(uint64_t a);
+static void open_log_if_needed(void);
 
-        /* 只扫私有内存（堆）：玩家对象在堆上。跳过 DLL 镜像与映射文件，
-           否则要白读几个 GB，扫描要拖到两分钟以上 */
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE
-            && prot_readable(mbi.Protect)) {
-            uint64_t off = 0;
-            while (off < sz) {
-                if (InterlockedCompareExchange(&g_scan_stop, 0, 0)) goto done;
-                SIZE_T n = (SIZE_T)((sz - off) < CH ? (sz - off) : CH);
-                SIZE_T got = 0;
-                if (ReadProcessMemory(h, (LPCVOID)(uintptr_t)(b + off),
-                                      buf, n, &got) && got >= 8) {
-                    SIZE_T m   = got & ~(SIZE_T)3;
-                    float *f   = (float *)buf;
-                    SIZE_T cnt = m / 4;
-                    for (SIZE_T i = 0; i + 1 < cnt; ++i) {
-                        float a = f[i];
-                        if (!(a >= 0.5f && a <= 1.5f)) continue;  /* NaN 也会被挡掉 */
-                        if (f[i + 1] != a) continue;
+typedef LONG (NTAPI *PFN_NtProc)(HANDLE);
 
-                        uint64_t cand = b + off + (uint64_t)i * 4 - 0xB90;
-                        if (cand < MINA) continue;
-                        /* 堆对象按 16 字节对齐 —— 挡掉数据段里偶然相等的 float 对 */
-                        if (cand & 0xF) continue;
-
-                        int32_t gv = 0, act = 0, wst = 0;
-                        float   rw = 0, cd = 0, gb = 0;
-
-                        /* 1) 格挡值：必须是 0..900 的 50 的倍数 */
-                        if (!rpm(h, cand + 0x8190, &gv, 4)) continue;
-                        if (gv < 0 || gv > 900 || (gv % 50) != 0) continue;
-
-                        /* 2) 排除全零页 / 非对象内存：真对象偏移 0 是方法表指针，
-                              指向目标 exe 的映像内。全零页是 0，浮点噪声也很少命中。
-                              这条比任何字段范围都硬，且不依赖 prog（prog 在满槽时可能是 0）。 */
-                        if (g_imageBase) {
-                            uint64_t vt = 0;
-                            if (!rpm(h, cand, &vt, 8)) continue;
-                            if (vt < g_imageBase + 0x1000ULL ||
-                                vt >= g_imageBase + 0x2BE0000ULL) continue;
-                        }
-
-                        /* 3) 整块读一次，剩下几个字段从缓冲里取，省 5 次系统调用 */
-                        if (!rpm(h, cand + BASE_OFF, buf2, SPAN)) continue;
-                        act = *(int32_t *)(buf2 + (0x8074 - BASE_OFF));
-                        rw  = *(float   *)(buf2 + (0x6C6C - BASE_OFF));
-                        cd  = *(float   *)(buf2 + (0x6C98 - BASE_OFF));
-                        if (act < -1 || act > 0x400) continue;
-                        if (!(rw >= -1000.0f && rw <= 10000.0f)) continue;
-                        if (!(cd >= -10.0f && cd <= 100.0f)) continue;
-
-                        /* 4) 格挡槽浮点 */
-                        if (!rpm(h, cand + 0x1180, &gb, 4)) continue;
-                        if (!(gb >= -1.0f && gb <= 1000.0f)) continue;
-                        /* 5) 武器状态 */
-                        if (!rpm(h, cand + 0x144, &wst, 4)) continue;
-                        if (wst < -1 || wst > 64) continue;
-
-                        found = 1;
-                        InterlockedExchange64(&g_scan_base, (LONG64)cand);
-                        goto done;
-                    }
-                }
-                off += n;
-                /* 进度按块更新：原来只在换区域时更新，
-                   遇到一个几 GB 的区域会长时间冻在同一个百分比，看起来像卡死 */
-                g_scan_pct = (LONG)(((b + off) - MINA) * 100 / (MAXA - MINA));
-            }
-        }
-
-        if (nxt <= addr) break;
-        addr = nxt;
-        g_scan_pct = (LONG)((addr - MINA) * 100 / (MAXA - MINA));
-    }
-
-done:
-    VirtualFree(buf, 0, MEM_RELEASE);
-    VirtualFree(buf2, 0, MEM_RELEASE);
-    g_scan_state = found ? 2 : 3;
-    return 0;
+static PFN_NtProc nt_proc_fn(const char *name) {
+    HMODULE m = GetModuleHandleW(L"ntdll.dll");
+    return m ? (PFN_NtProc)GetProcAddress(m, name) : NULL;
 }
 
-static void start_scan(void) {
-    if (g_scanThread) return;
-    if (!g_hProc) return;
+static void hook_install(void) {
+    g_hookArmed = 0;
+    if (!g_hProc || !g_imageBase) return;
+    uint64_t hook = g_imageBase + HOOK_RVA;
+
+    BYTE cur[HOOK_LEN];
+    if (!rpm(g_hProc, hook, cur, HOOK_LEN) || memcmp(cur, HOOK_ORIG, HOOK_LEN) != 0) {
+        wcscpy(g_hint, L"游戏版本不匹配，无法定位");
+        g_hookRetryAt = GetTickCount() + 60000;
+        return;
+    }
+
+    /* cave 必须在 ±2GB 内，jmp rel32 才够得着 */
+    static const int64_t deltas[] = { 0x4000000, 0x8000000, 0x10000000,
+                                      0x20000000, -0x4000000, -0x8000000 };
+    void *cave = NULL;
+    for (int i = 0; i < (int)(sizeof(deltas) / sizeof(deltas[0])) && !cave; ++i) {
+        cave = VirtualAllocEx(g_hProc, (void *)(uintptr_t)(g_imageBase + deltas[i]),
+                              0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    }
+    if (!cave) {
+        wcscpy(g_hint, L"分配 trampoline 失败");
+        g_hookRetryAt = GetTickCount() + 5000;
+        return;
+    }
+
+    uint64_t slot = (uint64_t)(uintptr_t)cave;
+    uint64_t code = slot + 0x10;
+    BYTE tramp[32];
+    int n = 0;
+    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x0D;   /* mov [rip+d], rcx */
+    int32_t d = (int32_t)(slot - (code + 7));
+    memcpy(tramp + n, &d, 4); n += 4;
+    memcpy(tramp + n, HOOK_ORIG, HOOK_LEN); n += HOOK_LEN;
+    tramp[n++] = 0xE9;                                          /* jmp hook+13 */
+    int32_t back = (int32_t)((hook + HOOK_LEN) - (code + n + 4));
+    memcpy(tramp + n, &back, 4); n += 4;
+
+    SIZE_T put = 0;
+    if (!WriteProcessMemory(g_hProc, (void *)(uintptr_t)code, tramp, n, &put) ||
+        put != (SIZE_T)n) {
+        VirtualFreeEx(g_hProc, cave, 0, MEM_RELEASE);
+        wcscpy(g_hint, L"写 trampoline 失败");
+        g_hookRetryAt = GetTickCount() + 5000;
+        return;
+    }
+
+    BYTE patch[HOOK_LEN];
+    memset(patch, 0x90, HOOK_LEN);
+    patch[0] = 0xE9;
+    int32_t rel = (int32_t)(code - (hook + 5));
+    memcpy(patch + 1, &rel, 4);
+
+    /* 取原始页保护：VirtualProtectEx 会把旧值写回第二个参数 */
+    DWORD origp = 0, oldp = 0;
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, PAGE_EXECUTE_READ, &origp);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, origp, &oldp);
+
+    PFN_NtProc susp = nt_proc_fn("NtSuspendProcess");
+    PFN_NtProc resu = nt_proc_fn("NtResumeProcess");
+
+    if (susp) susp(g_hProc);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, PAGE_EXECUTE_READWRITE, &oldp);
+    BOOL ok = WriteProcessMemory(g_hProc, (void *)(uintptr_t)hook, patch, HOOK_LEN, &put);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, origp, &oldp);
+    FlushInstructionCache(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN);
+    if (resu) resu(g_hProc);
+
+    if (!ok) {
+        VirtualFreeEx(g_hProc, cave, 0, MEM_RELEASE);
+        wcscpy(g_hint, L"打补丁失败");
+        g_hookRetryAt = GetTickCount() + 5000;
+        return;
+    }
+    g_cave = cave;
+    g_hookArmed = 1;
+    g_hookDeadline = GetTickCount() + HOOK_WAIT_MS;
+    wcscpy(g_hint, L"请举盾格挡一次…");
+}
+
+static void hook_remove(void) {
+    if (!g_hookArmed) return;
+    g_hookArmed = 0;
+    if (!g_hProc || !g_imageBase) return;
+    uint64_t hook = g_imageBase + HOOK_RVA;
+
+    DWORD origp = 0, oldp = 0;
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, PAGE_EXECUTE_READ, &origp);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, origp, &oldp);
+
+    PFN_NtProc susp = nt_proc_fn("NtSuspendProcess");
+    PFN_NtProc resu = nt_proc_fn("NtResumeProcess");
+
+    if (susp) susp(g_hProc);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, PAGE_EXECUTE_READWRITE, &oldp);
+    SIZE_T put = 0;
+    WriteProcessMemory(g_hProc, (void *)(uintptr_t)hook, HOOK_ORIG, HOOK_LEN, &put);
+    VirtualProtectEx(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN, origp, &oldp);
+    FlushInstructionCache(g_hProc, (void *)(uintptr_t)hook, HOOK_LEN);
+    if (resu) resu(g_hProc);
+
+    if (g_cave) { VirtualFreeEx(g_hProc, g_cave, 0, MEM_RELEASE); g_cave = NULL; }
+}
+
+/* 只接受"正在被消耗"的对象：GV > 0。
+   主菜单里玩家对象存在但 GV 恒为 0，这条能把它排除掉。 */
+static int addr_is_active(uint64_t a) {
+    if (!addr_looks_valid(a)) return 0;
+    int32_t gv = *(int32_t *)(g_blk + (0x8190 - BASE_OFF));
+    return gv > 0;
+}
+
+/* 每帧调用：装钩子 → 等 rcx → 还原 */
+static void hook_poll(void) {
+    if (!g_hProc || g_base) return;
     DWORD now = GetTickCount();
-    if (g_lastScanStart && (now - g_lastScanStart) < 800) return;  /* 防抖 */
-    g_lastScanStart = now;
-
-    InterlockedExchange(&g_scan_stop, 0);
-    InterlockedExchange64(&g_scan_base, 0);
-    g_scan_pct = 0;
-    g_scan_state = 1;
-    g_scanThread = (HANDLE)_beginthreadex(NULL, 0, scan_thread, (void *)g_hProc, 0, NULL);
-    if (!g_scanThread) g_scan_state = 3;
-}
-
-static void join_scan(void) {
-    if (g_scanThread) {
-        InterlockedExchange(&g_scan_stop, 1);
-        WaitForSingleObject(g_scanThread, 3000);
-        CloseHandle(g_scanThread);
-        g_scanThread = NULL;
-        InterlockedExchange(&g_scan_stop, 0);
+    if (!g_hookArmed) {
+        if ((int32_t)(now - g_hookRetryAt) < 0) return;
+        hook_install();
+        return;
+    }
+    uint64_t v = 0;
+    if (g_cave && rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) && v) {
+        if (addr_is_active(v)) {
+            hook_remove();
+            g_base = v;
+            g_readAddr = v + BASE_OFF;
+            g_baseLostSince = 0;
+            wcscpy(g_hint, L"");
+            open_log_if_needed();
+            return;
+        }
+        /* 是玩家但还没被消耗（菜单 / 站着不动）→ 继续等，不还原 */
+    }
+    if ((int32_t)(now - g_hookDeadline) >= 0) {
+        hook_remove();
+        wcscpy(g_hint, L"没抓到 · 举盾后再按 F8");
+        g_hookRetryAt = GetTickCount() + HOOK_RETRY_MS;
     }
 }
 
@@ -446,14 +486,18 @@ static int st_guard_down(void) {
 }
 
 /* 崩防剩余秒数：等待帧/60 + 填充剩余帧/60 */
+/* 游戏当前帧率估计。倒计时字段单位是"帧"，慢动作/暂停时帧率不是 60，
+   固定除 60 会显示成错误的秒数。用倒计时的实际下降速度反推。 */
+static float g_fps = 60.0f;
+
 static float st_gd_seconds(void) {
     float s = 0.0f;
-    if (g_st.gdw > 0.0f) s += g_st.gdw / 60.0f;
+    if (g_st.gdw > 0.0f) s += g_st.gdw / g_fps;
     float rate = g_st.gdr;
     if (rate > 0.0001f) {
         float left = 1.0f - g_st.prog;
         if (left < 0.0f) left = 0.0f;
-        s += left / (rate * 60.0f);
+        s += left / (rate * g_fps);
     }
     return s < 0.0f ? 0.0f : s;
 }
@@ -461,6 +505,26 @@ static float st_gd_seconds(void) {
 static void st_update(int gv, float wait, float prog, float gdw,
                       float gdr, float t98, DWORD now) {
     int prev = g_st.gv, had = g_st.have;
+
+    /* 用倒计时的下降速度估计帧率：180 帧 3 秒 → 60；慢动作时下降变慢 → 帧率变小 */
+    {
+        static float s_prevWait = 0.0f;
+        static DWORD s_prevNow  = 0;
+        if (had && s_prevNow && now > s_prevNow) {
+            float dw = s_prevWait - wait;
+            DWORD dt = now - s_prevNow;
+            if (dw > 0.0f && dw < 600.0f && dt > 4 && dt < 400) {
+                float inst = dw * 1000.0f / (float)dt;
+                if (inst > 10.0f && inst < 400.0f) {
+                    g_fps = g_fps * 0.9f + inst * 0.1f;
+                    if (g_fps < 10.0f)  g_fps = 10.0f;
+                    if (g_fps > 240.0f) g_fps = 240.0f;
+                }
+            }
+        }
+        s_prevWait = wait;
+        s_prevNow  = now;
+    }
 
     g_st.wait = wait;
     g_st.prog = prog;
@@ -606,8 +670,8 @@ static void draw_frame(void) {
             _snwprintf(s, 40, L"%.1fs", st_gd_seconds());
             s[39] = 0;
             c = C_DANGER;
-        } else if (g_st.wait > 0.5f) {
-            _snwprintf(s, 40, L"%.1fs", g_st.wait / 60.0f);
+        } else if (g_st.gv > 0 && g_st.wait > 0.5f) {
+            _snwprintf(s, 40, L"%.1fs", g_st.wait / g_fps);
             s[39] = 0;
         }
         draw_str(g, s, f_small, RectF(W - PAD - 80.0f, 6.0f, 80.0f, 16.0f),
@@ -768,26 +832,6 @@ static int addr_looks_valid(uint64_t a) {
     return 1;
 }
 
-/* 读 guard_addr.txt（hook_player.py 写的），验证通过就用 */
-static int try_saved_addr(void) {
-    wchar_t dir[MAX_PATH], path[MAX_PATH];
-    exe_dir(dir, MAX_PATH);
-    _snwprintf(path, MAX_PATH, L"%s\\guard_addr.txt", dir);
-    path[MAX_PATH - 1] = 0;
-    FILE *f = _wfopen(path, L"r");
-    if (!f) return 0;
-    char line[64] = {0};
-    if (!fgets(line, sizeof(line), f)) { fclose(f); return 0; }
-    fclose(f);
-    uint64_t a = (uint64_t)_strtoui64(line, NULL, 0);
-    if (!a || !addr_looks_valid(a)) return 0;
-    g_base = a;
-    g_readAddr = a + BASE_OFF;
-    wcscpy(g_hint, L"使用已保存地址");
-    open_log_if_needed();
-    return 1;
-}
-
 static void ensure_process(void) {
     if (g_hProc) return;
     DWORD pid = 0;
@@ -819,14 +863,13 @@ static void ensure_process(void) {
             open_log_if_needed();
             return;
         }
-        wcscpy(g_hint, L"已连接游戏，正在定位玩家…");
-        if (try_saved_addr()) return;
-        start_scan();
+        wcscpy(g_hint, L"正在定位玩家…");
+        g_hookRetryAt = GetTickCount();
     }
 }
 
 static void drop_process(void) {
-    join_scan();
+    hook_remove();
     if (g_hProc) { CloseHandle(g_hProc); g_hProc = NULL; }
     g_pid = 0;
     g_base = 0;
@@ -863,30 +906,9 @@ static void tick(void) {
         }
     }
 
-    /* 扫描结果回收 */
-    if (g_scan_state == 2) {
-        int64_t b = InterlockedExchange64(&g_scan_base, 0);
-        if (b > 0) {
-            g_base = (uint64_t)b;
-            g_readAddr = g_base + BASE_OFF;
-            g_baseLostSince = 0;
-            wcscpy(g_hint, L"");
-            open_log_if_needed();
-        }
-        g_scan_state = 0;
-        if (g_scanThread) { CloseHandle(g_scanThread); g_scanThread = NULL; }
-    } else if (g_scan_state == 3) {
-        g_scan_state = 0;
-        if (g_scanThread) { CloseHandle(g_scanThread); g_scanThread = NULL; }
-        wcscpy(g_hint, L"未找到玩家 · 按 F8 重试");
-    }
-
+    /* 没有基址：装钩子抓一次（不扫描内存） */
     if (g_base == 0) {
-        if (g_scan_state == 0 && (now - g_lastScanStart) > 3000) start_scan();
-        if (g_scan_state == 1) {
-            _snwprintf(g_hint, 96, L"正在定位玩家…  %d%%", (int)g_scan_pct);
-            g_hint[95] = 0;
-        }
+        hook_poll();
         render();
         return;
     }
@@ -936,8 +958,8 @@ static void tick(void) {
             g_base = 0;
             g_readAddr = 0;
             g_st.have = 0;
-            g_lastScanStart = 0;
-            start_scan();
+            hook_remove();
+            g_hookRetryAt = GetTickCount();
             wcscpy(g_hint, L"基址已失效，正在重抓…");
         }
         render();
@@ -972,9 +994,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_base = 0;
             g_readAddr = 0;
             g_st.have = 0;
-            g_lastScanStart = 0;
-            join_scan();
-            start_scan();
+            hook_remove();
+            g_hookRetryAt = GetTickCount();
             wcscpy(g_hint, L"正在重新定位玩家…");
             render();
         } else if (wp == HOTKEY_QUIT) {
@@ -1058,6 +1079,9 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        /* 必须在退出前还原：cave 是本进程分配的，进程一死内存就没了，
+           游戏里那条 jmp 会跳到未映射地址直接崩 */
+        hook_remove();
         PostQuitMessage(0);
         return 0;
     }

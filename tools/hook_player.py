@@ -187,14 +187,7 @@ def main():
         return
 
     print('\n[+] 玩家对象 = 0x%X' % got, flush=True)
-    # 写给 HUD 读（HUD 在仓库根目录）
-    import os
-    out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                       'guard_addr.txt')
-    with open(out, 'w', encoding='utf-8') as fp:
-        fp.write('0x%X\n' % got)
-    print('    已写入 %s' % out, flush=True)
-    print('    直接启动 NG4GuardHUD.exe 即可，它会自动读这个文件', flush=True)
+    print('    （HUD 自己也会做同样的钩子，这个脚本只是独立诊断用）', flush=True)
 
     blk = pm.read_bytes(got + 0x5F00, 0x2400)
     def i32(o): return struct.unpack_from('<i', blk, o - 0x5F00)[0]
