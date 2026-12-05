@@ -437,8 +437,12 @@ static float st_partial(void) {
 }
 
 static int st_guard_down(void) {
-    if (!g_st.have) return 0;   /* 无数据时不能判崩防：prog 初值 0 会恒成立 */
-    return (g_st.gdw > 0.5f) || (g_st.prog < 0.999f);
+    if (!g_st.have) return 0;   /* 无数据时不能判崩防 */
+    /* 真玩家常态下 prog 就是 0.0（实测 gv=0 wait=120 prog=0.0000），
+       所以不能写 prog < 0.999 —— 那会把"正常"也判成"恢复中"。
+       只有 prog 落在 (0,1) 中间，或者有恢复倒计时，才算崩防恢复。 */
+    if (g_st.gdw > 0.5f) return 1;
+    return (g_st.prog > 0.01f && g_st.prog < 0.999f);
 }
 
 /* 崩防剩余秒数：等待帧/60 + 填充剩余帧/60 */
