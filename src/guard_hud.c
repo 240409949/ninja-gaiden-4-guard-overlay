@@ -67,6 +67,7 @@ static const uint32_t O_PROG = 0x5F34 - BASE_OFF;   /* 0x034 */
 static const uint32_t O_GDW  = 0x5F38 - BASE_OFF;   /* 0x038 */
 static const uint32_t O_GDR  = 0x5F3C - BASE_OFF;   /* 0x03C */
 static const uint32_t O_T98  = 0x6C98 - BASE_OFF;   /* 0xD98 */
+static const uint32_t O_ACT  = 0x8074 - BASE_OFF;   /* 0x174 动作状态 */
 static const uint32_t O_GV   = 0x8190 - BASE_OFF;   /* 0x290 */
 static const uint32_t O_WAIT = 0x8194 - BASE_OFF;   /* 0x294 */
 
@@ -863,7 +864,7 @@ static void open_log_if_needed(void) {
         fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
-        fprintf(g_log, "t_ms,gv,wait,prog,gdwait,gdr,remaining\n");
+        fprintf(g_log, "t_ms,gv,act,wait,prog,gdwait,gdr,remaining\n");
     }
 }
 
@@ -988,6 +989,7 @@ static void tick(void) {
     }
 
     int   gv   = *(int32_t *)(g_blk + O_GV);
+    int   act  = *(int32_t *)(g_blk + O_ACT);
     float wait = *(float *)(g_blk + O_WAIT);
     float prog = *(float *)(g_blk + O_PROG);
     float gdw  = *(float *)(g_blk + O_GDW);
@@ -1010,8 +1012,9 @@ static void tick(void) {
         }
         st_update(gv, wait, prog, gdw, gdr, t98, now);
         if (g_log) {
-            fprintf(g_log, "%lu,%d,%.2f,%.4f,%.2f,%.6f,%d\n",
-                    (unsigned long)now, gv, wait, prog, gdw, gdr, st_remaining());
+            fprintf(g_log, "%lu,%d,%d,%.2f,%.4f,%.2f,%.6f,%d\n",
+                    (unsigned long)now, gv, act, wait, prog, gdw, gdr,
+                    st_remaining());
             fflush(g_log);
         }
     } else {
