@@ -119,6 +119,7 @@ static FontFamily *ff_ui = NULL, *ff_mono = NULL;
 static HANDLE   g_hProc = NULL;
 static DWORD    g_pid = 0;
 static uint64_t g_base = 0;
+static uint64_t g_imageBase = 0;   /* 目标 exe 的模块基址，用于校验对象方法表 */
 static uint64_t g_readAddr = 0;
 static unsigned char g_blk[SPAN];
 
@@ -153,6 +154,7 @@ static int      g_freeze   = 0;
 static int      g_freezeGv = 0;
 static int      g_topmost  = 1;
 static uint64_t g_lastTopmost = 0;
+static uint64_t g_forceAddr = 0;   /* --addr：跳过扫描，直接用这个地址 */
 
 /* 提示行 */
 static wchar_t g_hint[96] = L"";
@@ -275,7 +277,7 @@ static unsigned __stdcall scan_thread(void *arg) {
     HANDLE h = (HANDLE)arg;
     const uint64_t MINA = 0x10000ULL;
     const uint64_t MAXA = 0x00007FFFFFFFFFFFULL;
-    const SIZE_T   CH   = 0x100000;   /* 1MB */
+    const SIZE_T   CH   = 0x200000;   /* 2MB，减少 ReadProcessMemory 次数 */
 
     BYTE *buf = (BYTE *)VirtualAlloc(NULL, CH, MEM_COMMIT, PAGE_READWRITE);
     BYTE *buf2 = (BYTE *)VirtualAlloc(NULL, SPAN, MEM_COMMIT, PAGE_READWRITE);
@@ -299,9 +301,13 @@ static unsigned __stdcall scan_thread(void *arg) {
         if (sz == 0) break;
         uint64_t nxt = b + sz;
 
-        if (mbi.State == MEM_COMMIT && prot_readable(mbi.Protect)) {
+        /* 只扫私有内存（堆）：玩家对象在堆上。跳过 DLL 镜像与映射文件，
+           否则要白读几个 GB，扫描要拖到两分钟以上 */
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE
+            && prot_readable(mbi.Protect)) {
             uint64_t off = 0;
             while (off < sz) {
+                if (InterlockedCompareExchange(&g_scan_stop, 0, 0)) goto done;
                 SIZE_T n = (SIZE_T)((sz - off) < CH ? (sz - off) : CH);
                 SIZE_T got = 0;
                 if (ReadProcessMemory(h, (LPCVOID)(uintptr_t)(b + off),
@@ -320,37 +326,47 @@ static unsigned __stdcall scan_thread(void *arg) {
                         if (cand & 0xF) continue;
 
                         int32_t gv = 0, act = 0, wst = 0;
-                        float   rw = 0, cd = 0, hp = 0, gb = 0;
+                        float   rw = 0, cd = 0, gb = 0;
+
                         /* 1) 格挡值：必须是 0..900 的 50 的倍数 */
                         if (!rpm(h, cand + 0x8190, &gv, 4)) continue;
                         if (gv < 0 || gv > 900 || (gv % 50) != 0) continue;
-                        /* 2) HP：活着的玩家一定 > 0（这一条能挡掉整页清零的误判） */
-                        if (!rpm(h, cand + 0x6C28, &hp, 4)) continue;
-                        if (!(hp >= 1.0f && hp <= 1000000.0f)) continue;
-                        /* 3) 格挡槽浮点 */
+
+                        /* 2) 排除全零页 / 非对象内存：真对象偏移 0 是方法表指针，
+                              指向目标 exe 的映像内。全零页是 0，浮点噪声也很少命中。
+                              这条比任何字段范围都硬，且不依赖 prog（prog 在满槽时可能是 0）。 */
+                        if (g_imageBase) {
+                            uint64_t vt = 0;
+                            if (!rpm(h, cand, &vt, 8)) continue;
+                            if (vt < g_imageBase + 0x1000ULL ||
+                                vt >= g_imageBase + 0x2BE0000ULL) continue;
+                        }
+
+                        /* 3) 整块读一次，剩下几个字段从缓冲里取，省 5 次系统调用 */
+                        if (!rpm(h, cand + BASE_OFF, buf2, SPAN)) continue;
+                        act = *(int32_t *)(buf2 + (0x8074 - BASE_OFF));
+                        rw  = *(float   *)(buf2 + (0x6C6C - BASE_OFF));
+                        cd  = *(float   *)(buf2 + (0x6C98 - BASE_OFF));
+                        if (act < -1 || act > 0x400) continue;
+                        if (!(rw >= -1000.0f && rw <= 10000.0f)) continue;
+                        if (!(cd >= -10.0f && cd <= 100.0f)) continue;
+
+                        /* 4) 格挡槽浮点 */
                         if (!rpm(h, cand + 0x1180, &gb, 4)) continue;
                         if (!(gb >= -1.0f && gb <= 1000.0f)) continue;
-                        /* 4) 动作状态枚举 */
-                        if (!rpm(h, cand + 0x8074, &act, 4)) continue;
-                        if (act < -1 || act > 0x400) continue;
-                        /* 5) 恢复等待倒计时 */
-                        if (!rpm(h, cand + 0x6C6C, &rw, 4)) continue;
-                        if (!(rw >= -1000.0f && rw <= 10000.0f)) continue;
-                        /* 6) 崩防冷却计时器 */
-                        if (!rpm(h, cand + 0x6C98, &cd, 4)) continue;
-                        if (!(cd >= -10.0f && cd <= 100.0f)) continue;
-                        /* 7) 武器状态 */
+                        /* 5) 武器状态 */
                         if (!rpm(h, cand + 0x144, &wst, 4)) continue;
                         if (wst < -1 || wst > 64) continue;
-                        /* 8) 整块 0x2400 必须可读（HUD 每次就靠这一次读） */
-                        if (!rpm(h, cand + BASE_OFF, buf2, SPAN)) continue;
 
                         found = 1;
                         InterlockedExchange64(&g_scan_base, (LONG64)cand);
                         goto done;
                     }
                 }
-                off += CH;
+                off += n;
+                /* 进度按块更新：原来只在换区域时更新，
+                   遇到一个几 GB 的区域会长时间冻在同一个百分比，看起来像卡死 */
+                g_scan_pct = (LONG)(((b + off) - MINA) * 100 / (MAXA - MINA));
             }
         }
 
@@ -421,6 +437,7 @@ static float st_partial(void) {
 }
 
 static int st_guard_down(void) {
+    if (!g_st.have) return 0;   /* 无数据时不能判崩防：prog 初值 0 会恒成立 */
     return (g_st.gdw > 0.5f) || (g_st.prog < 0.999f);
 }
 
@@ -566,9 +583,14 @@ static void draw_frame(void) {
     Color barCol = gd ? C_DIM : col;
 
     /* ---- 标题行 ---- */
-    draw_str(g, gd ? L"崩防中" : L"格挡剩余", f_title,
-             RectF((float)PAD, 6.0f, 100.0f, 16.0f),
-             gd ? C_DANGER : C_DIM, StringAlignmentNear, StringAlignmentCenter);
+    {
+        const wchar_t *title = !online ? L"非战斗"
+                              : (gd ? L"崩防中" : L"格挡剩余");
+        Color tc = (!online) ? C_DIM : (gd ? C_DANGER : C_DIM);
+        draw_str(g, title, f_title,
+                 RectF((float)PAD, 6.0f, 110.0f, 16.0f),
+                 tc, StringAlignmentNear, StringAlignmentCenter);
+    }
 
     /* 右上角：崩防倒计时 / 回充倒计时 */
     {
@@ -706,6 +728,62 @@ static void render(void) {
 
 /* --------------------------------------------------------------- 定时 */
 
+/* 拿到基址后开日志。扫描成功和 --addr 两条路径都要调 */
+static void open_log_if_needed(void) {
+    if (!g_want_log || g_log) return;
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    exe_dir(dir, MAX_PATH);
+    _snwprintf(path, MAX_PATH, L"%s\\logs", dir);
+    path[MAX_PATH - 1] = 0;
+    CreateDirectoryW(path, NULL);
+    SYSTEMTIME stt; GetLocalTime(&stt);
+    _snwprintf(path, MAX_PATH,
+               L"%s\\logs\\hud_%04d%02d%02d_%02d%02d%02d.csv",
+               dir, stt.wYear, stt.wMonth, stt.wDay,
+               stt.wHour, stt.wMinute, stt.wSecond);
+    path[MAX_PATH - 1] = 0;
+    g_log = _wfopen(path, L"w");
+    if (g_log) {
+        fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
+                (unsigned long long)g_base,
+                (unsigned long long)g_imageBase);
+        fprintf(g_log, "t_ms,gv,wait,prog,gdwait,gdr,remaining\n");
+    }
+}
+
+/* 校验一个候选地址是不是玩家对象：GV 合法 + 帧步长双字段相等 */
+static int addr_looks_valid(uint64_t a) {
+    if (!g_hProc || a < 0x10000) return 0;
+    if (!rpm(g_hProc, a + BASE_OFF, g_blk, SPAN)) return 0;
+    int32_t gv = *(int32_t *)(g_blk + (0x8190 - BASE_OFF));
+    if (gv < 0 || gv > 900 || (gv % 50) != 0) return 0;
+    /* +0xB90 不在 9KB 块里（块从 0x5F00 开始），必须单独读 */
+    float b[2] = {0, 0};
+    if (!rpm(g_hProc, a + 0xB90, b, 8)) return 0;
+    if (!(b[0] >= 0.5f && b[0] <= 1.5f) || b[0] != b[1]) return 0;
+    return 1;
+}
+
+/* 读 guard_addr.txt（hook_player.py 写的），验证通过就用 */
+static int try_saved_addr(void) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    exe_dir(dir, MAX_PATH);
+    _snwprintf(path, MAX_PATH, L"%s\\guard_addr.txt", dir);
+    path[MAX_PATH - 1] = 0;
+    FILE *f = _wfopen(path, L"r");
+    if (!f) return 0;
+    char line[64] = {0};
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return 0; }
+    fclose(f);
+    uint64_t a = (uint64_t)_strtoui64(line, NULL, 0);
+    if (!a || !addr_looks_valid(a)) return 0;
+    g_base = a;
+    g_readAddr = a + BASE_OFF;
+    wcscpy(g_hint, L"使用已保存地址");
+    open_log_if_needed();
+    return 1;
+}
+
 static void ensure_process(void) {
     if (g_hProc) return;
     DWORD pid = 0;
@@ -713,11 +791,32 @@ static void ensure_process(void) {
     if (h) {
         g_hProc = h;
         g_pid   = pid;
+        g_imageBase = 0;
+        {
+            /* 目标 exe 的模块基址：对象偏移 0 的方法表必须在它的 .rdata 里 */
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+            if (snap != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32W me;
+                me.dwSize = sizeof(me);
+                if (Module32FirstW(snap, &me)) {
+                    g_imageBase = (uint64_t)(uintptr_t)me.modBaseAddr;
+                }
+                CloseHandle(snap);
+            }
+        }
         g_base  = 0;
         g_readAddr = 0;
         g_st.have = 0;
         g_baseLostSince = 0;
+        if (g_forceAddr) {
+            g_base = g_forceAddr;
+            g_readAddr = g_base + BASE_OFF;
+            wcscpy(g_hint, L"使用指定地址");
+            open_log_if_needed();
+            return;
+        }
         wcscpy(g_hint, L"已连接游戏，正在定位玩家…");
+        if (try_saved_addr()) return;
         start_scan();
     }
 }
@@ -768,21 +867,7 @@ static void tick(void) {
             g_readAddr = g_base + BASE_OFF;
             g_baseLostSince = 0;
             wcscpy(g_hint, L"");
-            if (g_want_log && !g_log) {
-                wchar_t dir[MAX_PATH], path[MAX_PATH];
-                exe_dir(dir, MAX_PATH);
-                _snwprintf(path, MAX_PATH, L"%s\\logs", dir);
-                path[MAX_PATH - 1] = 0;
-                CreateDirectoryW(path, NULL);
-                SYSTEMTIME stt; GetLocalTime(&stt);
-                _snwprintf(path, MAX_PATH,
-                           L"%s\\logs\\hud_%04d%02d%02d_%02d%02d%02d.csv",
-                           dir, stt.wYear, stt.wMonth, stt.wDay,
-                           stt.wHour, stt.wMinute, stt.wSecond);
-                path[MAX_PATH - 1] = 0;
-                g_log = _wfopen(path, L"w");
-                if (g_log) fprintf(g_log, "t_ms,gv,wait,prog,gdwait,gdr,remaining\n");
-            }
+            open_log_if_needed();
         }
         g_scan_state = 0;
         if (g_scanThread) { CloseHandle(g_scanThread); g_scanThread = NULL; }
@@ -1052,6 +1137,10 @@ static void parse_args(void) {
         else if (_wcsicmp(argv[i], L"--target") == 0 && i + 1 < argc) {
             wcsncpy(g_target, argv[++i], 79);
             g_target[79] = 0;
+        }
+        else if (_wcsicmp(argv[i], L"--addr") == 0 && i + 1 < argc) {
+            /* 直接指定玩家对象地址，跳过扫描（调试/救急用） */
+            g_forceAddr = (uint64_t)_wcstoui64(argv[++i], NULL, 0);
         }
     }
     LocalFree(argv);
