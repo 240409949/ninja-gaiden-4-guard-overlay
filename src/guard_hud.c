@@ -135,6 +135,7 @@ typedef struct {
     wchar_t ev[40];
     DWORD evUntil;
     DWORD lastChange;
+    DWORD gdUntil;           /* 崩防展示截止（游戏没给时长，按归零时刻估算） */
 } State;
 
 static State g_st;
@@ -440,6 +441,21 @@ static void hook_poll(void) {
     for (i = 0; i < g_candCnt; ++i) if (g_candA[i] == v) break;
     if (i == g_candCnt) {
         if (g_candCnt >= HOOK_MAXC) return;
+        /* 第一次见到这个对象：写一行画像，方便事后判断谁是玩家 */
+        if (g_log) {
+            uint64_t vt = 0;
+            rpm(g_hProc, v, &vt, 8);
+            int ok = addr_looks_valid(v);
+            int nz = 0;
+            for (int k = 0; k < (int)SPAN; ++k) if (g_blk[k]) nz++;
+            fprintf(g_log, "#CAND 0x%llX vt=0x%llX ok=%d gv=%d act=%d prog=%.3f gdw=%.2f nz=%d\n",
+                    (unsigned long long)v, (unsigned long long)vt, ok,
+                    *(int32_t *)(g_blk + (0x8190 - BASE_OFF)),
+                    *(int32_t *)(g_blk + (0x8074 - BASE_OFF)),
+                    *(float *)(g_blk + (0x5F34 - BASE_OFF)),
+                    *(float *)(g_blk + (0x5F38 - BASE_OFF)), nz);
+            fflush(g_log);
+        }
         g_candA[g_candCnt] = v;
         g_candN[g_candCnt] = 0;
         g_candCnt++;
@@ -495,10 +511,8 @@ static float st_partial(void) {
 }
 
 static int st_guard_down(void) {
-    if (!g_st.have) return 0;   /* 无数据时不能判崩防 */
-    /* 真玩家常态下 prog 就是 0.0（实测 gv=0 wait=120 prog=0.0000），
-       所以不能写 prog < 0.999 —— 那会把"正常"也判成"恢复中"。
-       只有 prog 落在 (0,1) 中间，或者有恢复倒计时，才算崩防恢复。 */
+    if (!g_st.have) return 0;
+    if (g_st.gdUntil && (int32_t)(g_st.gdUntil - GetTickCount()) > 0) return 1;
     if (g_st.gdw > 0.5f) return 1;
     return (g_st.prog > 0.01f && g_st.prog < 0.999f);
 }
@@ -509,6 +523,10 @@ static int st_guard_down(void) {
 static float g_fps = 60.0f;
 
 static float st_gd_seconds(void) {
+    if (g_st.gdUntil) {
+        int32_t left = (int32_t)(g_st.gdUntil - GetTickCount());
+        if (left > 0) return left / 1000.0f;
+    }
     float s = 0.0f;
     if (g_st.gdw > 0.0f) s += g_st.gdw / g_fps;
     float rate = g_st.gdr;
@@ -544,12 +562,24 @@ static void st_update(int gv, float wait, float prog, float gdw,
         s_prevNow  = now;
     }
 
+    float prevWait = g_st.wait;
+
     g_st.wait = wait;
     g_st.prog = prog;
     g_st.gdw  = gdw;
     g_st.gdr  = gdr;
     g_st.t98  = t98;
     g_st.gv   = gv;
+
+    /* 崩防判定：GV 归零时，如果倒计时还没走完（wait 仍 > 20 帧），
+       就不是正常恢复，而是被打穿了。
+       正常恢复的序列是 wait 从 180 一路数到 0，然后 GV 才减 100。
+       实测 gdw / prog 这两个字段全程为 0，不能用。 */
+    if (had && gv == 0 && prev >= 100) {
+        if (prevWait > 20.0f || (prev - gv) >= 200)
+            g_st.gdUntil = now + 2000;
+    }
+    if (gv > 0) g_st.gdUntil = 0;      /* 又能格挡了，崩防结束 */
     g_st.have = 1;
 
     if (!had) return;
@@ -1026,8 +1056,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_base = 0;
             g_readAddr = 0;
             g_st.have = 0;
-            hook_remove();
-            g_hookRetryAt = GetTickCount();
+            g_candCnt = 0;          /* 钩子不卸，重新统计候选 */
             wcscpy(g_hint, L"正在重新定位玩家…");
             render();
         } else if (wp == HOTKEY_QUIT) {
