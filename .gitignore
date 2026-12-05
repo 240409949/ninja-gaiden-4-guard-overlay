@@ -34,3 +34,6 @@ _pw.png
 _sheet.png
 _sanitize.py
 build.log
+
+# analysis scratch
+tools/cands.json
