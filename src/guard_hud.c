@@ -283,7 +283,6 @@ static int prot_readable(DWORD prot) {
 
 #define HOOK_RVA      0x559463
 #define HOOK_LEN      13
-#define HOOK_WAIT_MS  15000
 #define HOOK_RETRY_MS 2000
 #define HOOK_MAXC     16
 
@@ -293,7 +292,6 @@ static const BYTE HOOK_ORIG[HOOK_LEN] = {
 };
 
 static void *g_cave        = NULL;
-static DWORD g_hookDeadline = 0;
 static DWORD g_hookRetryAt  = 0;
 static int   g_hookArmed    = 0;
 
@@ -389,8 +387,8 @@ static void hook_install(void) {
     }
     g_cave = cave;
     g_hookArmed = 1;
-    g_hookDeadline = 0;
-    wcscpy(g_hint, L"格挡一次以定位…");
+    g_candCnt = 0;              /* 重新统计 */
+    wcscpy(g_hint, L"格挡几次以定位…");
 }
 
 static void hook_remove(void) {
@@ -431,10 +429,34 @@ static void hook_poll(void) {
     }
     uint64_t v = 0;
     if (!g_cave || !rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) || !v) return;
-    if (v == g_base) return;                 /* 还是原来那个，什么都不用做 */
-    if (!addr_looks_valid(v)) return;        /* 刚被别的对象写进来，下一帧再看 */
-    /* 只在刚扣过格挡值时接受，避免锁到共用的空转对象 */
-    if (*(int32_t *)(g_blk + (0x8190 - BASE_OFF)) <= 0) return;
+
+    /* 已锁定就不再切换：敌人格挡时这条指令同样会执行，
+       跟着切过去会读到敌人的格挡值，敌人一死对象释放就断线。 */
+    if (g_base) return;
+
+    /* 统计每个地址出现次数：玩家格挡远比单个敌人频繁，
+       攒够 3 次再确认，避免开局锁到敌人身上 */
+    int i;
+    for (i = 0; i < g_candCnt; ++i) if (g_candA[i] == v) break;
+    if (i == g_candCnt) {
+        if (g_candCnt >= HOOK_MAXC) return;
+        g_candA[g_candCnt] = v;
+        g_candN[g_candCnt] = 0;
+        g_candCnt++;
+    }
+    if (g_candN[i] < 1000000) g_candN[i]++;
+
+    int best = -1, bestN = 0;
+    for (i = 0; i < g_candCnt; ++i) {
+        if (g_candN[i] <= bestN) continue;
+        if (!addr_looks_valid(g_candA[i])) continue;
+        if (*(int32_t *)(g_blk + (0x8190 - BASE_OFF)) <= 0) continue;
+        bestN = g_candN[i];
+        best = i;
+    }
+    if (best < 0 || bestN < 3) return;
+    v = g_candA[best];
+    g_candCnt = 0;              /* 锁定后清空，下次重定位重新统计 */
 
     g_base = v;
     g_readAddr = v + BASE_OFF;
@@ -863,7 +885,7 @@ static void ensure_process(void) {
             open_log_if_needed();
             return;
         }
-        wcscpy(g_hint, L"格挡一次以定位…");
+        wcscpy(g_hint, L"格挡几次以定位…");
         g_hookRetryAt = GetTickCount();
     }
 }
@@ -916,12 +938,21 @@ static void tick(void) {
 
     /* 读字段 */
     if (!rpm(g_hProc, g_readAddr, g_blk, SPAN)) {
+        /* 进程真退出了才重连；否则只是这个对象没了，让钩子去找新的 */
+        if (WaitForSingleObject(g_hProc, 0) == WAIT_OBJECT_0) {
+            drop_process();
+            wcscpy(g_hint, L"等待游戏启动…");
+            render();
+            return;
+        }
         if (g_baseLostSince == 0) g_baseLostSince = now;
         if (now - g_baseLostSince > 1500) {
-            /* 游戏可能已重启 / 对象已释放 → 自动重抓 */
-            drop_process();
+            g_base = 0;
+            g_readAddr = 0;
+            g_st.have = 0;
+            g_hookRetryAt = GetTickCount();
+            wcscpy(g_hint, L"重新定位中…");
         }
-        wcscpy(g_hint, L"读取失败，正在重连…");
         render();
         return;
     }
@@ -956,12 +987,12 @@ static void tick(void) {
     } else {
         if (g_baseLostSince == 0) g_baseLostSince = now;
         if (now - g_baseLostSince > 2000) {
+            /* 只是这个对象不能用了，钩子继续挂着，等下一次格挡自动换新的 */
             g_base = 0;
             g_readAddr = 0;
             g_st.have = 0;
-            hook_remove();
             g_hookRetryAt = GetTickCount();
-            wcscpy(g_hint, L"基址已失效，正在重抓…");
+            wcscpy(g_hint, L"重新定位中…");
         }
         render();
         return;
