@@ -730,8 +730,11 @@ static void draw_frame(void) {
     /* ---- 大数字 ---- */
     {
         wchar_t s[16];
-        if (online) { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
-        else        { wcscpy(s, L"--"); }
+        /* 崩防时格挡值已被游戏重置为满，但角色在硬直里一次也挡不了，
+           所以显示 0 而不是 9 —— 否则数字和全灭的格子互相矛盾。 */
+        if (online && gd) { wcscpy(s, L"0"); }
+        else if (online)  { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
+        else              { wcscpy(s, L"--"); }
         Color c = online ? (gd ? C_DIM : col) : C_DIM;
 
         RectF nb;
