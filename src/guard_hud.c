@@ -283,8 +283,9 @@ static int prot_readable(DWORD prot) {
 
 #define HOOK_RVA      0x555B1E
 #define HOOK_LEN      13
-#define HOOK_WAIT_MS  5000
-#define HOOK_RETRY_MS 3000
+#define HOOK_WAIT_MS  2500
+#define HOOK_RETRY_MS 2000
+#define HOOK_MAXC     16
 
 static const BYTE HOOK_ORIG[HOOK_LEN] = {
     0xC5,0xFA,0x10,0x81,0x34,0xBB,0x00,0x00,   /* vmovss xmm0,[rcx+0xBB34] */
@@ -295,6 +296,12 @@ static void *g_cave        = NULL;
 static DWORD g_hookDeadline = 0;
 static DWORD g_hookRetryAt  = 0;
 static int   g_hookArmed    = 0;
+
+/* 同一条指令可能被多个对象调用，瞬时读到的可能是过路对象。
+   在窗口期内统计每个 rcx 出现次数，取最频繁的那个。 */
+static uint64_t g_candA[HOOK_MAXC];
+static int      g_candN[HOOK_MAXC];
+static int      g_candCnt = 0;
 
 static int  addr_looks_valid(uint64_t a);
 static void open_log_if_needed(void);
@@ -382,8 +389,9 @@ static void hook_install(void) {
     }
     g_cave = cave;
     g_hookArmed = 1;
+    g_candCnt = 0;
     g_hookDeadline = GetTickCount() + HOOK_WAIT_MS;
-    wcscpy(g_hint, L"请举盾格挡一次…");
+    wcscpy(g_hint, L"正在定位玩家…");
 }
 
 static void hook_remove(void) {
@@ -410,14 +418,6 @@ static void hook_remove(void) {
     if (g_cave) { VirtualFreeEx(g_hProc, g_cave, 0, MEM_RELEASE); g_cave = NULL; }
 }
 
-/* 只接受"正在被消耗"的对象：GV > 0。
-   主菜单里玩家对象存在但 GV 恒为 0，这条能把它排除掉。 */
-static int addr_is_active(uint64_t a) {
-    if (!addr_looks_valid(a)) return 0;
-    int32_t gv = *(int32_t *)(g_blk + (0x8190 - BASE_OFF));
-    return gv > 0;
-}
-
 /* 每帧调用：装钩子 → 等 rcx → 还原 */
 static void hook_poll(void) {
     if (!g_hProc || g_base) return;
@@ -429,21 +429,33 @@ static void hook_poll(void) {
     }
     uint64_t v = 0;
     if (g_cave && rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) && v) {
-        if (addr_is_active(v)) {
-            hook_remove();
-            g_base = v;
-            g_readAddr = v + BASE_OFF;
-            g_baseLostSince = 0;
-            wcscpy(g_hint, L"");
-            open_log_if_needed();
-            return;
+        int i;
+        for (i = 0; i < g_candCnt; ++i) if (g_candA[i] == v) break;
+        if (i == g_candCnt && g_candCnt < HOOK_MAXC) {
+            g_candA[g_candCnt] = v;
+            g_candN[g_candCnt] = 0;
+            g_candCnt++;
         }
-        /* 是玩家但还没被消耗（菜单 / 站着不动）→ 继续等，不还原 */
+        if (i < g_candCnt) g_candN[i]++;
     }
     if ((int32_t)(now - g_hookDeadline) >= 0) {
         hook_remove();
-        wcscpy(g_hint, L"没抓到 · 举盾后再按 F8");
-        g_hookRetryAt = GetTickCount() + HOOK_RETRY_MS;
+        int best = -1, bestN = 0;
+        for (int i = 0; i < g_candCnt; ++i) {
+            if (g_candN[i] < 3) continue;              /* 过路对象只出现一两次 */
+            if (!addr_looks_valid(g_candA[i])) continue;
+            if (g_candN[i] > bestN) { bestN = g_candN[i]; best = i; }
+        }
+        if (best >= 0) {
+            g_base = g_candA[best];
+            g_readAddr = g_base + BASE_OFF;
+            g_baseLostSince = 0;
+            wcscpy(g_hint, L"");
+            open_log_if_needed();
+        } else {
+            wcscpy(g_hint, L"没抓到 · 按 F8 重试");
+            g_hookRetryAt = GetTickCount() + HOOK_RETRY_MS;
+        }
     }
 }
 
@@ -829,6 +841,10 @@ static int addr_looks_valid(uint64_t a) {
     float b[2] = {0, 0};
     if (!rpm(g_hProc, a + 0xB90, b, 8)) return 0;
     if (!(b[0] >= 0.5f && b[0] <= 1.5f) || b[0] != b[1]) return 0;
+    /* 非全零：主菜单里那个空转对象 9KB 全是 0，真玩家总有一堆计时器/标志 */
+    int nz = 0;
+    for (int i = 0; i < (int)SPAN; ++i) if (g_blk[i]) { if (++nz >= 8) break; }
+    if (nz < 8) return 0;
     return 1;
 }
 

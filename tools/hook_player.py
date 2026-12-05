@@ -154,14 +154,21 @@ def main():
     print('[+] 钩子已挂，等待玩家对象（最多 %.0f 秒）…' % args.wait, flush=True)
     print('    >>> 现在去举盾挨打 <<<', flush=True)
 
-    got = 0
+    # 统计每个 rcx 出现的次数：同一条指令可能被多个对象调用，
+    # 出现最频繁的那个才是每帧都在更新的玩家
+    counts = {}
     t0 = time.time()
     while time.time() - t0 < args.wait:
         v = struct.unpack('<Q', pm.read_bytes(cave, 8))[0]
         if v:
-            got = v
-            break
-        time.sleep(0.02)
+            counts[v] = counts.get(v, 0) + 1
+        time.sleep(0.01)
+    got = 0
+    if counts:
+        print('    出现过的 rcx：', flush=True)
+        for a, c in sorted(counts.items(), key=lambda x: -x[1])[:6]:
+            print('      0x%X  %d 次' % (a, c), flush=True)
+        got = max(counts, key=counts.get)
 
     # 还原
     ntdll.NtSuspendProcess(ctypes.c_void_p(h))
