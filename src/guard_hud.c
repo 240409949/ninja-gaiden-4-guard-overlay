@@ -68,6 +68,7 @@ static const uint32_t O_GDW  = 0x5F38 - BASE_OFF;   /* 0x038 */
 static const uint32_t O_GDR  = 0x5F3C - BASE_OFF;   /* 0x03C */
 static const uint32_t O_T98  = 0x6C98 - BASE_OFF;   /* 0xD98 */
 static const uint32_t O_ACT  = 0x8074 - BASE_OFF;   /* 0x174 动作状态 */
+static const uint32_t O_RECOV = 0x6C6C - BASE_OFF;  /* 0xD6C 恢复/硬直倒计时（帧） */
 static const uint32_t O_GV   = 0x8190 - BASE_OFF;   /* 0x290 */
 static const uint32_t O_WAIT = 0x8194 - BASE_OFF;   /* 0x294 */
 
@@ -136,7 +137,8 @@ typedef struct {
     wchar_t ev[40];
     DWORD evUntil;
     DWORD lastChange;
-    DWORD gdUntil;           /* 崩防展示截止（游戏没给时长，按归零时刻估算） */
+    DWORD gdUntil;           /* 崩防展示截止 */
+    int   gdFromGame;        /* 1 = 截止时间来自 +0x6C6C，而不是兜底估算 */
 } State;
 
 static State g_st;
@@ -539,7 +541,7 @@ static float st_gd_seconds(void) {
     return s < 0.0f ? 0.0f : s;
 }
 
-static void st_update(int gv, float wait, float prog, float gdw,
+static void st_update(int gv, float wait, float recov, float prog, float gdw,
                       float gdr, float t98, DWORD now) {
     int prev = g_st.gv, had = g_st.have;
 
@@ -577,10 +579,29 @@ static void st_update(int gv, float wait, float prog, float gdw,
        正常恢复的序列是 wait 从 180 一路数到 0，然后 GV 才减 100。
        实测 gdw / prog 这两个字段全程为 0，不能用。 */
     if (had && gv == 0 && prev >= 100) {
-        if (prevWait > 20.0f || (prev - gv) >= 200)
-            g_st.gdUntil = now + 2000;
+        if (prevWait > 20.0f || (prev - gv) >= 200) {
+            /* 崩防时长不猜：格挡函数在被打穿时把 +0x6C6C 写成 180 帧
+               （DMG_RECOVERY_WAIT 的另一条分支，见 exe+0x555C9A）。
+               取不到这个值时才退回 3 秒。 */
+            int fromGame = (recov > 0.0f && recov < 900.0f);
+            float secs = fromGame ? recov / g_fps : 3.0f;
+            if (secs < 0.2f) secs = 0.2f;
+            if (secs > 15.0f) secs = 15.0f;
+            g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
+            g_st.gdFromGame = fromGame;
+        }
     }
-    if (gv > 0) g_st.gdUntil = 0;      /* 又能格挡了，崩防结束 */
+    /* 崩防期间每帧跟着游戏自己的倒计时走，慢动作/暂停自动正确 */
+    if (g_st.gdUntil) {
+        if (gv > 0) {
+            g_st.gdUntil = 0;                  /* 又能格挡了，崩防结束 */
+            g_st.gdFromGame = 0;
+        } else if (g_st.gdFromGame && recov > 0.0f && recov < 900.0f) {
+            g_st.gdUntil = now + (DWORD)(recov / g_fps * 1000.0f);
+        } else if ((int32_t)(g_st.gdUntil - now) <= 0) {
+            g_st.gdUntil = 0;
+        }
+    }
     g_st.have = 1;
 
     if (!had) return;
@@ -867,7 +888,7 @@ static void open_log_if_needed(void) {
         fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
-        fprintf(g_log, "t_ms,gv,act,wait,prog,gdwait,gdr,remaining\n");
+        fprintf(g_log, "t_ms,gv,act,wait,recov,prog,gdwait,gdr,remaining\n");
     }
 }
 
@@ -945,10 +966,10 @@ static void tick(void) {
     }
 
     if (g_demo) {
-        int gv; float wait, prog, gdw, gdr, t98;
+        int gv; float wait, prog, gdw, gdr, t98, recov = 0.0f;
         demo_read(&gv, &wait, &prog, &gdw, &gdr, &t98);
         g_st.have = 1;
-        st_update(gv, wait, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, prog, gdw, gdr, t98, now);
         render();
         return;
     }
@@ -993,6 +1014,7 @@ static void tick(void) {
 
     int   gv   = *(int32_t *)(g_blk + O_GV);
     int   act  = *(int32_t *)(g_blk + O_ACT);
+    float recov = *(float *)(g_blk + O_RECOV);
     float wait = *(float *)(g_blk + O_WAIT);
     float prog = *(float *)(g_blk + O_PROG);
     float gdw  = *(float *)(g_blk + O_GDW);
@@ -1000,6 +1022,7 @@ static void tick(void) {
     float t98  = *(float *)(g_blk + O_T98);
 
     wait = fin(wait, 0.0f);
+    recov = fin(recov, 0.0f);
     prog = fin(prog, 1.0f);
     gdw  = fin(gdw, 0.0f);
     gdr  = fin(gdr, 0.0f);
@@ -1013,10 +1036,10 @@ static void tick(void) {
             wpm(g_hProc, g_readAddr + O_GV, &f, 4);
             gv = g_freezeGv;
         }
-        st_update(gv, wait, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, prog, gdw, gdr, t98, now);
         if (g_log) {
-            fprintf(g_log, "%lu,%d,%d,%.2f,%.4f,%.2f,%.6f,%d\n",
-                    (unsigned long)now, gv, act, wait, prog, gdw, gdr,
+            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.4f,%.2f,%.6f,%d\n",
+                    (unsigned long)now, gv, act, wait, recov, prog, gdw, gdr,
                     st_remaining());
             fflush(g_log);
         }
