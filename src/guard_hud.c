@@ -281,15 +281,15 @@ static int prot_readable(DWORD prot) {
  * 最多等 5 秒就还原，不长期占用代码段。
  */
 
-#define HOOK_RVA      0x555B1E
+#define HOOK_RVA      0x559463
 #define HOOK_LEN      13
-#define HOOK_WAIT_MS  2500
+#define HOOK_WAIT_MS  15000
 #define HOOK_RETRY_MS 2000
 #define HOOK_MAXC     16
 
 static const BYTE HOOK_ORIG[HOOK_LEN] = {
-    0xC5,0xFA,0x10,0x81,0x34,0xBB,0x00,0x00,   /* vmovss xmm0,[rcx+0xBB34] */
-    0xC4,0x41,0x20,0x57,0xDB                  /* vxorps xmm11,xmm11,xmm11 */
+    0x01,0x9E,0x90,0x81,0x00,0x00,            /* add [rsi+0x8190], ebx */
+    0x44,0x39,0xBE,0x90,0x81,0x00,0x00        /* cmp [rsi+0x8190], r15d */
 };
 
 static void *g_cave        = NULL;
@@ -343,7 +343,7 @@ static void hook_install(void) {
     uint64_t code = slot + 0x10;
     BYTE tramp[32];
     int n = 0;
-    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x0D;   /* mov [rip+d], rcx */
+    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], rsi */
     int32_t d = (int32_t)(slot - (code + 7));
     memcpy(tramp + n, &d, 4); n += 4;
     memcpy(tramp + n, HOOK_ORIG, HOOK_LEN); n += HOOK_LEN;
@@ -389,9 +389,8 @@ static void hook_install(void) {
     }
     g_cave = cave;
     g_hookArmed = 1;
-    g_candCnt = 0;
-    g_hookDeadline = GetTickCount() + HOOK_WAIT_MS;
-    wcscpy(g_hint, L"正在定位玩家…");
+    g_hookDeadline = 0;
+    wcscpy(g_hint, L"格挡一次以定位…");
 }
 
 static void hook_remove(void) {
@@ -418,9 +417,12 @@ static void hook_remove(void) {
     if (g_cave) { VirtualFreeEx(g_hProc, g_cave, 0, MEM_RELEASE); g_cave = NULL; }
 }
 
-/* 每帧调用：装钩子 → 等 rcx → 还原 */
+/* 每帧调用。钩子常驻：每帧都能拿到当前 rcx，
+   换场景 / 换关卡后新对象会自动顶上来，不需要 F8。
+   cave 用的是 VirtualAllocEx 分配的内存，实测本进程退出后仍保留，
+   所以即使 HUD 被强杀，游戏里那条跳转依然指向有效代码，不会崩。 */
 static void hook_poll(void) {
-    if (!g_hProc || g_base) return;
+    if (!g_hProc) return;
     DWORD now = GetTickCount();
     if (!g_hookArmed) {
         if ((int32_t)(now - g_hookRetryAt) < 0) return;
@@ -428,35 +430,17 @@ static void hook_poll(void) {
         return;
     }
     uint64_t v = 0;
-    if (g_cave && rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) && v) {
-        int i;
-        for (i = 0; i < g_candCnt; ++i) if (g_candA[i] == v) break;
-        if (i == g_candCnt && g_candCnt < HOOK_MAXC) {
-            g_candA[g_candCnt] = v;
-            g_candN[g_candCnt] = 0;
-            g_candCnt++;
-        }
-        if (i < g_candCnt) g_candN[i]++;
-    }
-    if ((int32_t)(now - g_hookDeadline) >= 0) {
-        hook_remove();
-        int best = -1, bestN = 0;
-        for (int i = 0; i < g_candCnt; ++i) {
-            if (g_candN[i] < 3) continue;              /* 过路对象只出现一两次 */
-            if (!addr_looks_valid(g_candA[i])) continue;
-            if (g_candN[i] > bestN) { bestN = g_candN[i]; best = i; }
-        }
-        if (best >= 0) {
-            g_base = g_candA[best];
-            g_readAddr = g_base + BASE_OFF;
-            g_baseLostSince = 0;
-            wcscpy(g_hint, L"");
-            open_log_if_needed();
-        } else {
-            wcscpy(g_hint, L"没抓到 · 按 F8 重试");
-            g_hookRetryAt = GetTickCount() + HOOK_RETRY_MS;
-        }
-    }
+    if (!g_cave || !rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) || !v) return;
+    if (v == g_base) return;                 /* 还是原来那个，什么都不用做 */
+    if (!addr_looks_valid(v)) return;        /* 刚被别的对象写进来，下一帧再看 */
+    /* 只在刚扣过格挡值时接受，避免锁到共用的空转对象 */
+    if (*(int32_t *)(g_blk + (0x8190 - BASE_OFF)) <= 0) return;
+
+    g_base = v;
+    g_readAddr = v + BASE_OFF;
+    g_baseLostSince = 0;
+    wcscpy(g_hint, L"");
+    open_log_if_needed();
 }
 
 /* ------------------------------------------------------------- 状态机 */
@@ -879,7 +863,7 @@ static void ensure_process(void) {
             open_log_if_needed();
             return;
         }
-        wcscpy(g_hint, L"正在定位玩家…");
+        wcscpy(g_hint, L"格挡一次以定位…");
         g_hookRetryAt = GetTickCount();
     }
 }
@@ -922,9 +906,10 @@ static void tick(void) {
         }
     }
 
-    /* 没有基址：装钩子抓一次（不扫描内存） */
+    /* 常驻钩子：每帧都读一次 slot，换场景后新对象会自动顶上来 */
+    hook_poll();
+
     if (g_base == 0) {
-        hook_poll();
         render();
         return;
     }
