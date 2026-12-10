@@ -707,10 +707,11 @@ static void draw_frame(void) {
         g.DrawPath(&pen, &p);
     }
 
-    int r      = st_remaining();
     int n      = st_cells();
-    int gd     = st_guard_down();
     int online = g_st.have;
+    /* 还没定位到玩家时按满槽显示：能等到定位，说明当时没在挨打。 */
+    int r      = online ? st_remaining() : n;
+    int gd     = st_guard_down();
 
     Color col = C_DIM;
     if (online) {
@@ -754,8 +755,7 @@ static void draw_frame(void) {
         /* 崩防时格挡值已被游戏重置为满，但角色在硬直里一次也挡不了，
            所以显示 0 而不是 9 —— 否则数字和全灭的格子互相矛盾。 */
         if (online && gd) { wcscpy(s, L"0"); }
-        else if (online)  { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
-        else              { wcscpy(s, L"--"); }
+        else              { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
         Color c = online ? (gd ? C_DIM : col) : C_DIM;
 
         RectF nb;
@@ -786,8 +786,10 @@ static void draw_frame(void) {
         for (int i = 0; i < n; ++i) {
             float x0 = PAD + i * (cw + gap);
             fill_round(g, &bt, RectF(x0, y0, cw, y1 - y0), 3.0f);
-            if (!online || gd) continue;   /* 崩防中格挡槽不可用，只留空轨 */
-            float f = (i < r) ? 1.0f : ((i == r) ? part : 0.0f);
+            if (gd) continue;              /* 崩防中格挡槽不可用，只留空轨 */
+            float f;
+            if (!online) f = 1.0f;         /* 还没定位：满槽 */
+            else f = (i < r) ? 1.0f : ((i == r) ? part : 0.0f);
             if (f > 0.02f) {
                 fill_round(g, &bf, RectF(x0, y0, cw * f, y1 - y0), 3.0f);
             }
