@@ -14,7 +14,7 @@
  *   blocks left = (900 - gv) / 100
  *
  * build : build.bat (MSVC x64)
- * usage : NG4GuardHUD.exe [--demo] [--log] [--target <exe>]
+ * usage : NG4GuardHUD.exe [--demo] [--log] [--max <blocks>] [--target <exe>]
  * keys  : drag to move / F7 click-through / F8 rescan / F9 quit
  * ==========================================================================*/
 
@@ -122,6 +122,7 @@ static FontFamily *ff_ui = NULL, *ff_mono = NULL;
 static HANDLE   g_hProc = NULL;
 static DWORD    g_pid = 0;
 static uint64_t g_base = 0;
+static int      g_forceMax = 0;    /* --max N：手工指定格挡上限（格），0 = 用默认 9 */
 static uint64_t g_imageBase = 0;   /* 目标 exe 的模块基址，用于校验对象方法表 */
 static uint64_t g_readAddr = 0;
 static unsigned char g_blk[SPAN];
@@ -549,7 +550,7 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
     /* 上限自适应：默认按 9 次（900）显示，一旦读到更大的格挡值，
        说明这一局的上限更高（GuardLv 技能 / 死狂模式），按格向上取整。
        只会抬高，不会降低，避免数值抖动。 */
-    if (gv > g_st.max) {
+    if (!g_forceMax && gv > g_st.max) {
         int m = ((gv + g_st.unit - 1) / g_st.unit) * g_st.unit;
         if (m > GV_HARD_MAX) m = GV_HARD_MAX;
         g_st.max = m;
@@ -1270,6 +1271,12 @@ static void parse_args(void) {
             wcsncpy(g_target, argv[++i], 79);
             g_target[79] = 0;
         }
+        else if (_wcsicmp(argv[i], L"--max") == 0 && i + 1 < argc) {
+            /* 格挡上限不是固定 9：不学技能 / 死狂模式会降到 3 或 5 次。
+               游戏没把这个值放在玩家对象里，只能手工指定。 */
+            int n = _wtoi(argv[++i]);
+            if (n >= 1 && n <= 40) g_forceMax = n;
+        }
         else if (_wcsicmp(argv[i], L"--addr") == 0 && i + 1 < argc) {
             /* 直接指定玩家对象地址，跳过扫描（调试/救急用） */
             g_forceAddr = (uint64_t)_wcstoui64(argv[++i], NULL, 0);
@@ -1288,13 +1295,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     if (GdiplusStartup(&g_gdiToken, &gsi, NULL) != Ok) return 1;
 
     memset(&g_st, 0, sizeof(g_st));
-    g_st.max      = DEF_MAX;
     g_st.unit     = DEF_UNIT;
+    g_st.max      = DEF_MAX;
     g_st.prog     = 1.0f;
     g_st.interval = 120.0f;
     g_st.have     = 0;
 
     parse_args();
+    /* --max 在 parse_args 里才解析出来，所以上限要在它之后确定 */
+    if (g_forceMax > 0) g_st.max = g_forceMax * DEF_UNIT;
     load_cfg();
 
     if (!init_gdi()) return 1;
