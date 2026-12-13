@@ -72,7 +72,8 @@ static const uint32_t O_RECOV = 0x6C6C - BASE_OFF;  /* 0xD6C 恢复/硬直倒计
 static const uint32_t O_GV   = 0x8190 - BASE_OFF;   /* 0x290 */
 static const uint32_t O_WAIT = 0x8194 - BASE_OFF;   /* 0x294 */
 
-static const int   DEF_MAX  = 900;
+static const int   DEF_MAX  = 900;   /* 默认 9 次，实际由 st_learn_max 自适应 */
+static const int   GV_HARD_MAX = 4000;  /* 40 次，远超任何技能/模式的上限 */
 static const int   DEF_UNIT = 100;
 
 /* 颜色（ARGB） */
@@ -545,6 +546,15 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
                       float gdr, float t98, DWORD now) {
     int prev = g_st.gv, had = g_st.have;
 
+    /* 上限自适应：默认按 9 次（900）显示，一旦读到更大的格挡值，
+       说明这一局的上限更高（GuardLv 技能 / 死狂模式），按格向上取整。
+       只会抬高，不会降低，避免数值抖动。 */
+    if (gv > g_st.max) {
+        int m = ((gv + g_st.unit - 1) / g_st.unit) * g_st.unit;
+        if (m > GV_HARD_MAX) m = GV_HARD_MAX;
+        g_st.max = m;
+    }
+
     /* 用倒计时的下降速度估计帧率：180 帧 3 秒 → 60；慢动作时下降变慢 → 帧率变小 */
     {
         static float s_prevWait = 0.0f;
@@ -899,7 +909,9 @@ static int addr_looks_valid(uint64_t a) {
     if (!g_hProc || a < 0x10000) return 0;
     if (!rpm(g_hProc, a + BASE_OFF, g_blk, SPAN)) return 0;
     int32_t gv = *(int32_t *)(g_blk + (0x8190 - BASE_OFF));
-    if (gv < 0 || gv > 900 || (gv % 50) != 0) return 0;
+    /* 上限不是固定的 9 次：GuardLv 技能与死狂模式会改。
+       这里只排除明显不可能的值，不拿 900 当硬边界。 */
+    if (gv < 0 || gv > GV_HARD_MAX || (gv % 50) != 0) return 0;
     /* +0xB90 不在 9KB 块里（块从 0x5F00 开始），必须单独读 */
     float b[2] = {0, 0};
     if (!rpm(g_hProc, a + 0xB90, b, 8)) return 0;
@@ -1030,7 +1042,7 @@ static void tick(void) {
     gdr  = fin(gdr, 0.0f);
     t98  = fin(t98, 0.0f);
 
-    if (gv >= -100 && gv <= g_st.max + g_st.unit) {
+    if (gv >= -100 && gv <= GV_HARD_MAX) {
         g_baseLostSince = 0;
         wcscpy(g_hint, L"");
         if (g_freeze && g_debug) {
