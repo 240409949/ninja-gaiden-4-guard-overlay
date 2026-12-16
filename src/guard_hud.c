@@ -150,6 +150,9 @@ typedef struct {
     DWORD gdStart;           /* 崩防起点 */
     float gdTotal;           /* 崩防总时长（秒），画恢复条用 */
     int   gdFromGame;        /* 1 = 截止时间来自 +0x8194 倒计时 */
+    int   brkPend;           /* 挂起的崩防候选（等下一帧看 recov 动不动） */
+    float brkPendRecov;
+    DWORD brkPendAt;
 } State;
 
 static State g_st;
@@ -674,11 +677,34 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
          - 正常回充：wait 数到 0 后 gv -= 100，wait 回到 120 空闲循环（<=150）
          - 受伤：gv 被游戏清零，wait 继续往下数（不被重置），+0x6C6C 跳到 ~600 */
     int dropped   = had && gv < prev;
+    int gvUp      = had && gv > prev;
     float waitUp  = wait - prevWait;
-    int waitReset = waitUp > 20.0f && wait > 150.0f;   /* 被重置回 180 */
+    int waitReset = waitUp > 20.0f && wait > 150.0f;   /* 被重置回 ~180 */
     int recovJump = (recov - prevRecov) > 100.0f;      /* 受击恢复计时器起跳 */
+    int recovMoved = (recov - prevRecov) > 0.01f || (prevRecov - recov) > 0.01f;
 
-    if (dropped && waitReset) {
+    /* 崩防的三种形态（2026-12-17 训练场实测补）：
+       1) wait 被重置回 ~179/180 且 recov 开始走（训练场：recov 12 -> 11）
+       2) wait 本来就是 180（连续格挡后被打穿）：recov 落在 599.x 而不是 600.0
+       3) waitReset 但这一帧 recov 还没动 —— 精防长这样（recov 12.0 纹丝不动、wait 钉在 180.0），
+          挂起一帧：下一帧 recov 动了才算崩防，没动就是精防，忽略 */
+    int brk = 0;
+    if (had && !gvUp) {
+        if (waitReset && recovMoved) brk = 1;
+        else if (recovJump && !waitReset && recov < 599.5f) brk = 1;
+    }
+    if (had && !gvUp && waitReset && !recovMoved && !recovJump) {
+        if (!g_st.brkPend) {
+            g_st.brkPend = 1;
+            g_st.brkPendRecov = recov;
+            g_st.brkPendAt = now;
+        }
+    } else if (g_st.brkPend) {
+        if (recovMoved && (now - g_st.brkPendAt) < 200) brk = 1;
+        g_st.brkPend = 0;
+    }
+
+    if (brk) {
         /* 崩防窗口：wait 被写成 180 帧（3 秒），但 3 秒是回充倒计时不是硬直。
            36 次崩防样本里最早再次成功格挡出现在 859ms 之后，所以封顶 0.85 秒。
            慢动作/暂停时帧率不是 60，所以按 wait/g_fps 换算。 */
@@ -689,18 +715,18 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
         g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
         g_st.gdTotal = secs;
         g_st.gdFromGame = 1;
-    } else if (dropped && recovJump) {
-        /* 受伤：不是崩防 */
+    } else if (dropped && recovJump && recov >= 599.5f) {
+        /* 受伤：不是崩防（受伤的 recov 是 600.0，崩防是 599.x） */
         g_st.gdUntil = 0;
         g_st.gdFromGame = 0;
     }
-    /* 崩防期间跟着 wait 倒计时走（按住防御时 wait 会被游戏冻住，所以封顶 3 秒）；
+    /* 崩防期间跟着 wait 倒计时走（按住防御时 wait 会被游戏冻住，所以有封顶）；
        成功挡下下一击（gv 上升）就提前结束 */
     if (g_st.gdUntil) {
         if (!g_st.gdFromGame || (int32_t)(g_st.gdUntil - now) <= 0) {
             g_st.gdUntil = 0;
             g_st.gdFromGame = 0;
-        } else if (!dropped && gv > prev) {
+        } else if (gvUp) {
             g_st.gdUntil = 0;                  /* 又能格挡了，崩防结束 */
             g_st.gdFromGame = 0;
         } else {
@@ -720,7 +746,7 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
     }
     g_st.have = 1;
 
-    if (!had) return;
+    if (!had) { g_st.brkPend = 0; return; }
 
     int d = gv - prev;
     if (d != 0) {
@@ -728,9 +754,9 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
         if (wait > 1.0f) g_st.interval = wait;
     }
 
-    if (dropped && waitReset) {
+    if (brk) {
         st_fire(L"崩防", now, 1800);
-    } else if (recovJump && recov > 400.0f) {
+    } else if (recovJump && recov >= 599.5f) {
         st_fire(L"受伤", now, 1500);
     } else if (d >= g_st.unit) {
         wchar_t s[40];
