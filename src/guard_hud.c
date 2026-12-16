@@ -141,7 +141,7 @@ static DWORD           g_baseLostSince = 0;
 typedef struct {
     int   max, unit;
     int   gv, have;
-    float wait, recov, prog, gdw, gdr, t98;
+    float wait, recov, cd, prog, gdw, gdr, t98;
     float interval;          /* 上次观察到的 WAIT 峰值 */
     wchar_t ev[40];
     DWORD evUntil;
@@ -622,7 +622,7 @@ static float st_gd_seconds(void) {
     return s < 0.0f ? 0.0f : s;
 }
 
-static void st_update(int gv, float wait, float recov, float prog, float gdw,
+static void st_update(int gv, float wait, float recov, float cd, float prog, float gdw,
                       float gdr, float t98, DWORD now) {
     int prev = g_st.gv, had = g_st.have;
 
@@ -657,9 +657,11 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
 
     float prevWait = g_st.wait;
     float prevRecov = g_st.recov;
+    float prevCd = g_st.cd;
 
     g_st.wait = wait;
     g_st.recov = recov;
+    g_st.cd = cd;
     g_st.prog = prog;
     g_st.gdw  = gdw;
     g_st.gdr  = gdr;
@@ -708,6 +710,12 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
         g_st.brkPend = 0;
     }
 
+    /* 受伤（训练场形态）：被打时 cd98 从 <=0 跳到 ~9、gv 被清零、wait 不重置、
+       recov 不跳 600（只走 12->0->12 的空闲循环）。精防的 wait 钉在 180.0，所以排除 wait>=179.5。 */
+    int dmg = 0;
+    if (had && !gvUp && !brk && !waitReset && (cd - prevCd) > 3.0f && cd >= 7.0f && cd <= 12.0f && wait < 179.5f)
+        dmg = 1;
+
     if (brk) {
         /* 崩防窗口：wait 被写成 180 帧（3 秒），但 3 秒是回充倒计时不是硬直。
            36 次崩防样本里最早再次成功格挡出现在 859ms 之后，所以封顶 0.85 秒。
@@ -719,8 +727,8 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
         g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
         g_st.gdTotal = secs;
         g_st.gdFromGame = 1;
-    } else if (dropped && recovJump && recov >= 599.5f) {
-        /* 受伤：不是崩防（受伤的 recov 是 600.0，崩防是 599.x） */
+    } else if (dmg || (dropped && recovJump && recov >= 599.5f)) {
+        /* 受伤：不是崩防（挑战模式受伤的 recov 是 600.0，崩防是 599.x） */
         g_st.gdUntil = 0;
         g_st.gdFromGame = 0;
     }
@@ -760,7 +768,7 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
 
     if (brk) {
         st_fire(L"崩防", now, 1800);
-    } else if (recovJump && recov >= 599.5f) {
+    } else if (dmg || (recovJump && recov >= 599.5f)) {
         st_fire(L"受伤", now, 1500);
     } else if (d >= g_st.unit) {
         wchar_t s[40];
@@ -1126,7 +1134,7 @@ static void tick(void) {
         int gv; float wait, prog, gdw, gdr, t98, recov = 0.0f;
         demo_read(&gv, &wait, &prog, &gdw, &gdr, &t98);
         g_st.have = 1;
-        st_update(gv, wait, recov, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, 0.0f, prog, gdw, gdr, t98, now);
         render();
         return;
     }
@@ -1230,7 +1238,7 @@ static void tick(void) {
             wpm(g_hProc, g_readAddr + O_GV, &f, 4);
             gv = g_freezeGv;
         }
-        st_update(gv, wait, recov, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, cd98, prog, gdw, gdr, t98, now);
         if (g_log) {
             fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d\n",
                     (unsigned long)now, gv, act, wait, recov, cd98, prog, gdw, gdr,
