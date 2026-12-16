@@ -599,10 +599,11 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
             /* 崩防时长不猜：格挡函数在被打穿时把 +0x6C6C 写成 180 帧
                （DMG_RECOVERY_WAIT 的另一条分支，见 exe+0x555C9A）。
                取不到这个值时才退回 3 秒。 */
-            int fromGame = (recov > 0.0f && recov < 900.0f);
-            float secs = fromGame ? recov / g_fps : 3.0f;
-            if (secs < 0.2f) secs = 0.2f;
-            if (secs > 15.0f) secs = 15.0f;
+            /* +0x6C6C 崩防时不稳定：实测有 600，也有 12（0.2 秒）。
+               只信合理区间 [1 秒, 4 秒] 的值，其余用 2.5 秒兜底。 */
+            float rsec = recov / g_fps;
+            int fromGame = (rsec >= 1.0f && rsec <= 4.0f);
+            float secs = fromGame ? rsec : 2.5f;
             g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
             g_st.gdFromGame = fromGame;
         }
@@ -612,8 +613,10 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
         if (gv > 0) {
             g_st.gdUntil = 0;                  /* 又能格挡了，崩防结束 */
             g_st.gdFromGame = 0;
-        } else if (g_st.gdFromGame && recov > 0.0f && recov < 900.0f) {
-            g_st.gdUntil = now + (DWORD)(recov / g_fps * 1000.0f);
+        } else if (g_st.gdFromGame) {
+            float rsec = recov / g_fps;
+            if (rsec >= 1.0f && rsec <= 4.0f)
+                g_st.gdUntil = now + (DWORD)(rsec * 1000.0f);
         } else if ((int32_t)(g_st.gdUntil - now) <= 0) {
             g_st.gdUntil = 0;
         }
