@@ -5,17 +5,19 @@
  * in a layered, always-on-top window.
  *
  *   player+0x8190  int32   guard value   0 = full (9 blocks), 900 = empty
- *   player+0x8194  float   frames until the value next changes
- *   player+0x5F34  float   guard-down recovery progress, 0..1
- *   player+0x5F38  float   frames left before recovery starts
- *   player+0x5F3C  float   guard-down fill rate per frame
- *   player+0x6C98  float   guard-down cooldown timer
+ *   player+0x8194  float   frames until the value next changes (180 after a block)
+ *   player+0x6C98  float   guard cooldown timer (10 after a block, >=5 after a break)
+ *   player+0x6C6C  float   hit-recovery timer (~600 on damage, idle cycle 120)
+ *   player+0x5F34/5F38/5F3C  unreliable (0, 1.0 or garbage) - not used
  *
  *   blocks left = (900 - gv) / 100
+ *   guard break = gv drops while 0x8194 is reset back to ~180
+ *   (block function exe+0x55935E..0x559663: gv += cost, then if gv crossed the
+ *    threshold gv = max(gv - 200, 0) and wait = 180)
  *
  * build : build.bat (MSVC x64)
  * usage : NG4GuardHUD.exe [--demo] [--log] [--max <blocks>] [--target <exe>]
- * keys  : drag to move / F7 click-through / F8 rescan / F9 quit
+ * keys  : drag to move / F4 or F11 marker / F7 click-through / F8 rescan / F9 quit
  * ==========================================================================*/
 
 #define WIN32_LEAN_AND_MEAN
@@ -53,6 +55,7 @@ using namespace Gdiplus;
 #define HOTKEY_RESET  5
 #define HOTKEY_TOP    6
 #define HOTKEY_MARK   7
+#define HOTKEY_MARK2  8
 #define TIMER_TICK   1
 #define TIMER_SLOW   2
 
@@ -69,6 +72,7 @@ static const uint32_t O_GDR  = 0x5F3C - BASE_OFF;   /* 0x03C */
 static const uint32_t O_T98  = 0x6C98 - BASE_OFF;   /* 0xD98 */
 static const uint32_t O_ACT  = 0x8074 - BASE_OFF;   /* 0x174 动作状态 */
 static const uint32_t O_RECOV = 0x6C6C - BASE_OFF;  /* 0xD6C 恢复/硬直倒计时（帧） */
+static const uint32_t O_CD98  = 0x6C98 - BASE_OFF;  /* 0xD98 格挡判定冷却（float） */
 static const uint32_t O_GV   = 0x8190 - BASE_OFF;   /* 0x290 */
 static const uint32_t O_WAIT = 0x8194 - BASE_OFF;   /* 0x294 */
 
@@ -106,6 +110,7 @@ static int  g_grabDX = 0, g_grabDY = 0;
 static int  g_click_through = 0;
 static int  g_demo = 0;
 static int  g_want_log = 0;
+static int  g_hkOk[10];          /* RegisterHotKey 结果，写进日志排查热键被抢 */
 
 /* 绘制 */
 static HDC     g_memDC = NULL;
@@ -134,13 +139,15 @@ static DWORD           g_baseLostSince = 0;
 typedef struct {
     int   max, unit;
     int   gv, have;
-    float wait, prog, gdw, gdr, t98;
+    float wait, recov, prog, gdw, gdr, t98;
     float interval;          /* 上次观察到的 WAIT 峰值 */
     wchar_t ev[40];
     DWORD evUntil;
     DWORD lastChange;
     DWORD gdUntil;           /* 崩防展示截止 */
-    int   gdFromGame;        /* 1 = 截止时间来自 +0x6C6C，而不是兜底估算 */
+    DWORD gdStart;           /* 崩防起点 */
+    float gdTotal;           /* 崩防总时长（秒），画恢复条用 */
+    int   gdFromGame;        /* 1 = 截止时间来自 +0x8194 倒计时 */
 } State;
 
 static State g_st;
@@ -309,6 +316,15 @@ static uint64_t g_candA[HOOK_MAXC];
 static int      g_candN[HOOK_MAXC];
 static int      g_candCnt = 0;
 
+/* 切场景 / 回主菜单后旧玩家对象还在内存里但字段全部冻结，
+   HUD 会一直显示最后一帧的值（看起来像"固定 9 次"）。
+   用「字段签名长时间不变」判定对象已失效，再等钩子报来新对象时自动切过去。 */
+static int      g_baseStale  = 0;
+static uint32_t g_sigLast    = 0;
+static DWORD    g_sigAt      = 0;
+static uint64_t g_switchCand = 0;
+static int      g_switchN    = 0;
+
 static int  addr_looks_valid(uint64_t a);
 static void open_log_if_needed(void);
 
@@ -325,7 +341,10 @@ static void hook_install(void) {
     uint64_t hook = g_imageBase + HOOK_RVA;
 
     BYTE cur[HOOK_LEN];
-    if (!rpm(g_hProc, hook, cur, HOOK_LEN) || memcmp(cur, HOOK_ORIG, HOOK_LEN) != 0) {
+    if (!rpm(g_hProc, hook, cur, HOOK_LEN) ||
+        (memcmp(cur, HOOK_ORIG, HOOK_LEN) != 0 && cur[0] != 0xE9)) {
+        /* e9 开头 = 上一个 HUD 被强杀时留下的钩子，直接覆盖即可；
+           其余情况才是真正的版本不匹配。 */
         wcscpy(g_hint, L"游戏版本不匹配，无法定位");
         g_hookRetryAt = GetTickCount() + 60000;
         return;
@@ -439,8 +458,30 @@ static void hook_poll(void) {
     if (!g_cave || !rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, &v, 8) || !v) return;
 
     /* 已锁定就不再切换：敌人格挡时这条指令同样会执行，
-       跟着切过去会读到敌人的格挡值，敌人一死对象释放就断线。 */
-    if (g_base) return;
+       跟着切过去会读到敌人的格挡值，敌人一死对象释放就断线。
+       唯一例外：当前对象已经冻结（切场景后的残留对象），且钩子报来的
+       新对象签名合法、有格挡值（刚格挡过）——才切换。 */
+    if (g_base) {
+        if (!g_baseStale || v == g_base) { g_switchCand = 0; g_switchN = 0; return; }
+        if (!addr_looks_valid(v)) return;
+        if (*(int32_t *)(g_blk + (0x8190 - BASE_OFF)) <= 0) return;
+        if (g_switchCand != v) { g_switchCand = v; g_switchN = 0; }
+        if (++g_switchN < 2) return;
+        g_switchCand = 0;
+        g_switchN = 0;
+        g_base = v;
+        g_readAddr = v + BASE_OFF;
+        g_baseStale = 0;
+        g_sigAt = now;
+        g_st.have = 0;
+        if (g_log) {
+            fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
+                    (unsigned long long)g_base,
+                    (unsigned long long)g_imageBase);
+            fflush(g_log);
+        }
+        return;
+    }
 
     /* 统计每个地址出现次数：玩家格挡远比单个敌人频繁，
        攒够 3 次再确认，避免开局锁到敌人身上 */
@@ -484,8 +525,17 @@ static void hook_poll(void) {
     g_base = v;
     g_readAddr = v + BASE_OFF;
     g_baseLostSince = 0;
+    g_baseStale = 0;
+    g_sigAt = now;
     wcscpy(g_hint, L"");
     open_log_if_needed();
+    /* 重新定位后把新基址再写一行，外部采样脚本才能跟上（切场景/重开后基址会变） */
+    if (g_log) {
+        fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
+                (unsigned long long)g_base,
+                (unsigned long long)g_imageBase);
+        fflush(g_log);
+    }
 }
 
 /* ------------------------------------------------------------- 状态机 */
@@ -519,9 +569,10 @@ static float st_partial(void) {
 
 static int st_guard_down(void) {
     if (!g_st.have) return 0;
-    if (g_st.gdUntil && (int32_t)(g_st.gdUntil - GetTickCount()) > 0) return 1;
-    if (g_st.gdw > 0.5f) return 1;
-    return (g_st.prog > 0.01f && g_st.prog < 0.999f);
+    /* 只看状态机自己维护的窗口。+0x5F34/5F38/5F3C 实测全程为 0 或 1 或垃圾值
+       （2026-12-16 日志里 gdw 连续 3 分钟恒为 1.00），拿它们当判据会让面板
+       卡在"崩防中"。 */
+    return g_st.gdUntil && (int32_t)(g_st.gdUntil - GetTickCount()) > 0;
 }
 
 /* 崩防剩余秒数：等待帧/60 + 填充剩余帧/60 */
@@ -579,59 +630,84 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
     }
 
     float prevWait = g_st.wait;
+    float prevRecov = g_st.recov;
 
     g_st.wait = wait;
+    g_st.recov = recov;
     g_st.prog = prog;
     g_st.gdw  = gdw;
     g_st.gdr  = gdr;
     g_st.t98  = t98;
     g_st.gv   = gv;
 
-    /* 崩防判定：GV 归零时，如果倒计时还没走完（wait 仍 > 20 帧），
-       就不是正常恢复，而是被打穿了。
-       正常恢复的序列是 wait 从 180 一路数到 0，然后 GV 才减 100。
-       实测 gdw / prog 这两个字段全程为 0，不能用。 */
-    if (had && gv == 0 && prev >= 100) {
-        /* 精防成功也会把 GV 重置为满，但同时会把 wait 重置成 180。
-           只有 wait 停在中间不动（没被重置）才是被打穿。 */
-        int waitReset = (wait > prevWait + 5.0f);
-        if (!waitReset && (prevWait > 20.0f || (prev - gv) >= 200)) {
-            /* 崩防时长不猜：格挡函数在被打穿时把 +0x6C6C 写成 180 帧
-               （DMG_RECOVERY_WAIT 的另一条分支，见 exe+0x555C9A）。
-               取不到这个值时才退回 3 秒。 */
-            /* +0x6C6C 崩防时不稳定：实测有 600，也有 12（0.2 秒）。
-               只信合理区间 [1 秒, 4 秒] 的值，其余用 2.5 秒兜底。 */
-            float rsec = recov / g_fps;
-            int fromGame = (rsec >= 1.0f && rsec <= 4.0f);
-            float secs = fromGame ? rsec : 2.5f;
-            g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
-            g_st.gdFromGame = fromGame;
-        }
+    /* 崩防判定（按格挡函数 exe+0x55935E..0x559663 重写）：
+       格挡成功时游戏先 gv += 100（低耗攻击 50 / 带标记 150，见 0x559411/0x559463）；
+       若加完 gv 越过阈值（[rbp+0xF0] != 0）就走打穿分支 0x559626：
+         gv = max(gv - 200, 0)   -> 净变化 -100 / -50 / -150 或归零
+         wait(+0x8194) = 180
+         cd98(+0x6C98) = max(cd98, 5)
+       所以 HUD 看到的崩防是：gv 下降，且 wait 被重置回 180。
+       两种不是崩防的 gv 下降：
+         - 正常回充：wait 数到 0 后 gv -= 100，wait 回到 120 空闲循环（<=150）
+         - 受伤：gv 被游戏清零，wait 继续往下数（不被重置），+0x6C6C 跳到 ~600 */
+    int dropped   = had && gv < prev;
+    float waitUp  = wait - prevWait;
+    int waitReset = waitUp > 20.0f && wait > 150.0f;   /* 被重置回 180 */
+    int recovJump = (recov - prevRecov) > 100.0f;      /* 受击恢复计时器起跳 */
+
+    if (dropped && waitReset) {
+        /* 崩防时长：wait 被写成 180 帧，随游戏帧数往下数（约 3 秒）。
+           慢动作/暂停时帧率不是 60，所以按 wait/g_fps 换算。 */
+        float secs = wait / g_fps;
+        if (secs < 0.2f) secs = 0.2f;
+        if (secs > 3.0f) secs = 3.0f;
+        g_st.gdStart = now;
+        g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
+        g_st.gdTotal = secs;
+        g_st.gdFromGame = 1;
+    } else if (dropped && recovJump) {
+        /* 受伤：不是崩防 */
+        g_st.gdUntil = 0;
+        g_st.gdFromGame = 0;
     }
-    /* 崩防期间每帧跟着游戏自己的倒计时走，慢动作/暂停自动正确 */
+    /* 崩防期间跟着 wait 倒计时走（按住防御时 wait 会被游戏冻住，所以封顶 3 秒）；
+       成功挡下下一击（gv 上升）就提前结束 */
     if (g_st.gdUntil) {
-        if (gv > 0) {
+        if (!g_st.gdFromGame || (int32_t)(g_st.gdUntil - now) <= 0) {
+            g_st.gdUntil = 0;
+            g_st.gdFromGame = 0;
+        } else if (!dropped && gv > prev) {
             g_st.gdUntil = 0;                  /* 又能格挡了，崩防结束 */
             g_st.gdFromGame = 0;
-        } else if (g_st.gdFromGame) {
-            float rsec = recov / g_fps;
-            if (rsec >= 1.0f && rsec <= 4.0f)
-                g_st.gdUntil = now + (DWORD)(rsec * 1000.0f);
-        } else if ((int32_t)(g_st.gdUntil - now) <= 0) {
-            g_st.gdUntil = 0;
+        } else {
+            DWORD cap = g_st.gdStart + (DWORD)(g_st.gdTotal * 1000.0f);
+            if ((int32_t)(g_st.gdUntil - cap) > 0) g_st.gdUntil = cap;
+            if (wait > 0.5f && wait <= 181.0f) {
+                float secs = wait / g_fps;
+                if (secs < 0.05f) secs = 0.05f;
+                DWORD u = now + (DWORD)(secs * 1000.0f);
+                if ((int32_t)(u - g_st.gdUntil) < 0) g_st.gdUntil = u;
+            }
+            if ((int32_t)(g_st.gdUntil - now) <= 0) {
+                g_st.gdUntil = 0;
+                g_st.gdFromGame = 0;
+            }
         }
     }
     g_st.have = 1;
 
     if (!had) return;
-    if (gv == prev) return;
 
     int d = gv - prev;
-    g_st.lastChange = now;
-    if (wait > 1.0f) g_st.interval = wait;
+    if (d != 0) {
+        g_st.lastChange = now;
+        if (wait > 1.0f) g_st.interval = wait;
+    }
 
-    if (gv == 0 && prev >= g_st.unit * 3 && wait <= prevWait + 5.0f) {
+    if (dropped && waitReset) {
         st_fire(L"崩防", now, 1800);
+    } else if (recovJump && recov > 400.0f) {
+        st_fire(L"受伤", now, 1500);
     } else if (d >= g_st.unit) {
         wchar_t s[40];
         _snwprintf(s, 40, L"格挡 +%d", d);
@@ -827,7 +903,7 @@ static void draw_frame(void) {
         SolidBrush bt(C_TRACK);
         fill_round(g, &bt, RectF(bx, by, bw2, bh), 2.0f);
 
-        float left = 1.0f - g_st.prog;
+        float left = g_st.gdTotal > 0.05f ? st_gd_seconds() / g_st.gdTotal : 0.0f;
         if (left < 0.0f) left = 0.0f;
         if (left > 1.0f) left = 1.0f;
         if (left > 0.005f) {
@@ -909,7 +985,11 @@ static void open_log_if_needed(void) {
         fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
-        fprintf(g_log, "t_ms,gv,act,wait,recov,prog,gdwait,gdr,remaining\n");
+        fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining\n");
+        fprintf(g_log, "#HK ct=%d regrab=%d quit=%d freeze=%d reset=%d top=%d mark=%d mark2=%d\n",
+                g_hkOk[HOTKEY_CT], g_hkOk[HOTKEY_REGRAB], g_hkOk[HOTKEY_QUIT],
+                g_hkOk[HOTKEY_FREEZE], g_hkOk[HOTKEY_RESET], g_hkOk[HOTKEY_TOP],
+                g_hkOk[HOTKEY_MARK], g_hkOk[HOTKEY_MARK2]);
     }
 }
 
@@ -1038,6 +1118,7 @@ static void tick(void) {
     int   gv   = *(int32_t *)(g_blk + O_GV);
     int   act  = *(int32_t *)(g_blk + O_ACT);
     float recov = *(float *)(g_blk + O_RECOV);
+    float cd98  = *(float *)(g_blk + O_CD98);
     float wait = *(float *)(g_blk + O_WAIT);
     float prog = *(float *)(g_blk + O_PROG);
     float gdw  = *(float *)(g_blk + O_GDW);
@@ -1046,10 +1127,34 @@ static void tick(void) {
 
     wait = fin(wait, 0.0f);
     recov = fin(recov, 0.0f);
+    cd98  = fin(cd98, 0.0f);
     prog = fin(prog, 1.0f);
     gdw  = fin(gdw, 0.0f);
     gdr  = fin(gdr, 0.0f);
     t98  = fin(t98, 0.0f);
+
+    /* 对象冻结检测：字段签名 2.5 秒纹丝不动 → 锁到的是切场景后残留的旧对象，
+       让 hook_poll 在钩子报来新对象时自动切过去（暂停时也会冻结，但暂停期间
+       没人格挡，钩子不会报新地址，所以不会误切） */
+    {
+        uint32_t h = 2166136261u;
+        uint32_t u;
+        #define MIX32(x) (h = (h ^ (uint32_t)(x)) * 16777619u)
+        MIX32(gv); MIX32(act);
+        memcpy(&u, &wait, 4);  MIX32(u);
+        memcpy(&u, &recov, 4); MIX32(u);
+        memcpy(&u, &cd98, 4);  MIX32(u);
+        memcpy(&u, &prog, 4);  MIX32(u);
+        memcpy(&u, &gdw, 4);   MIX32(u);
+        #undef MIX32
+        if (h != g_sigLast) {
+            g_sigLast = h;
+            g_sigAt = now;
+            g_baseStale = 0;
+        } else if (g_sigAt && (now - g_sigAt) > 2500) {
+            g_baseStale = 1;
+        }
+    }
 
     if (gv >= -100 && gv <= GV_HARD_MAX) {
         g_baseLostSince = 0;
@@ -1061,8 +1166,8 @@ static void tick(void) {
         }
         st_update(gv, wait, recov, prog, gdw, gdr, t98, now);
         if (g_log) {
-            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.4f,%.2f,%.6f,%d\n",
-                    (unsigned long)now, gv, act, wait, recov, prog, gdw, gdr,
+            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d\n",
+                    (unsigned long)now, gv, act, wait, recov, cd98, prog, gdw, gdr,
                     st_remaining());
             fflush(g_log);
         }
@@ -1141,7 +1246,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             st_fire(g_topmost ? L"置顶开" : L"置顶关", GetTickCount(), 900);
             render();
-        } else if (wp == HOTKEY_MARK) {
+        } else if (wp == HOTKEY_MARK || wp == HOTKEY_MARK2) {
             if (g_log) {
                 fprintf(g_log, "#MARK,%lu,%d\n",
                         (unsigned long)GetTickCount(), g_st.have ? g_st.gv : -1);
@@ -1189,6 +1294,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == VK_F6) SendMessageW(h, WM_HOTKEY, HOTKEY_RESET, 0);
         else if (wp == VK_F10) SendMessageW(h, WM_HOTKEY, HOTKEY_TOP, 0);
         else if (wp == VK_F4) SendMessageW(h, WM_HOTKEY, HOTKEY_MARK, 0);
+        else if (wp == VK_F11) SendMessageW(h, WM_HOTKEY, HOTKEY_MARK2, 0);
         return 0;
 
     case WM_DESTROY:
@@ -1318,13 +1424,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     init_fonts();
     if (!create_window()) return 1;
 
-    RegisterHotKey(g_hwnd, HOTKEY_CT,     MOD_NOREPEAT, VK_F7);
-    RegisterHotKey(g_hwnd, HOTKEY_REGRAB, MOD_NOREPEAT, VK_F8);
-    RegisterHotKey(g_hwnd, HOTKEY_QUIT,   MOD_NOREPEAT, VK_F9);
-    RegisterHotKey(g_hwnd, HOTKEY_FREEZE, MOD_NOREPEAT, VK_F5);
-    RegisterHotKey(g_hwnd, HOTKEY_RESET,  MOD_NOREPEAT, VK_F6);
-    RegisterHotKey(g_hwnd, HOTKEY_TOP,    MOD_NOREPEAT, VK_F10);
-    RegisterHotKey(g_hwnd, HOTKEY_MARK,   MOD_NOREPEAT, VK_F4);
+    g_hkOk[HOTKEY_CT]     = RegisterHotKey(g_hwnd, HOTKEY_CT,     MOD_NOREPEAT, VK_F7) ? 1 : 0;
+    g_hkOk[HOTKEY_REGRAB] = RegisterHotKey(g_hwnd, HOTKEY_REGRAB, MOD_NOREPEAT, VK_F8) ? 1 : 0;
+    g_hkOk[HOTKEY_QUIT]   = RegisterHotKey(g_hwnd, HOTKEY_QUIT,   MOD_NOREPEAT, VK_F9) ? 1 : 0;
+    g_hkOk[HOTKEY_FREEZE] = RegisterHotKey(g_hwnd, HOTKEY_FREEZE, MOD_NOREPEAT, VK_F5) ? 1 : 0;
+    g_hkOk[HOTKEY_RESET]  = RegisterHotKey(g_hwnd, HOTKEY_RESET,  MOD_NOREPEAT, VK_F6) ? 1 : 0;
+    g_hkOk[HOTKEY_TOP]    = RegisterHotKey(g_hwnd, HOTKEY_TOP,    MOD_NOREPEAT, VK_F10) ? 1 : 0;
+    g_hkOk[HOTKEY_MARK]   = RegisterHotKey(g_hwnd, HOTKEY_MARK,   MOD_NOREPEAT, VK_F4) ? 1 : 0;
+    g_hkOk[HOTKEY_MARK2]  = RegisterHotKey(g_hwnd, HOTKEY_MARK2,  MOD_NOREPEAT, VK_F11) ? 1 : 0;
 
     if (g_demo) {
         g_demoT0 = GetTickCount();
