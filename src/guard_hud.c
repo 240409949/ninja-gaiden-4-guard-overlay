@@ -288,13 +288,15 @@ static int prot_readable(DWORD prot) {
  */
 
 #define HOOK_RVA      0x559463
-#define HOOK_LEN      13
+/* 只覆盖 add 那 6 字节。不能连后面的 cmp 一起盖：
+   exe+0x559404 有一条 jcc 直接跳到 0x559469（cmp 的起点，精防走这条路），
+   把 cmp 盖成 NOP 会让 cmovge 读到错误的标志位，精防就被判成崩防。 */
+#define HOOK_LEN      6
 #define HOOK_RETRY_MS 2000
 #define HOOK_MAXC     16
 
 static const BYTE HOOK_ORIG[HOOK_LEN] = {
-    0x01,0x9E,0x90,0x81,0x00,0x00,            /* add [rsi+0x8190], ebx */
-    0x44,0x39,0xBE,0x90,0x81,0x00,0x00        /* cmp [rsi+0x8190], r15d */
+    0x01,0x9E,0x90,0x81,0x00,0x00            /* add [rsi+0x8190], ebx */
 };
 
 static void *g_cave        = NULL;
