@@ -142,6 +142,9 @@ typedef struct {
     int   max, unit;
     int   gv, have;
     float wait, recov, cd, prog, gdw, gdr, t98;
+    int   c60, c64;          /* +0x6C60/0x6C64：挨打时被改写的计数（闪避/格挡不动） */
+    int   dmgPend;
+    DWORD dmgPendAt;
     float interval;          /* 上次观察到的 WAIT 峰值 */
     wchar_t ev[40];
     DWORD evUntil;
@@ -622,8 +625,8 @@ static float st_gd_seconds(void) {
     return s < 0.0f ? 0.0f : s;
 }
 
-static void st_update(int gv, float wait, float recov, float cd, float prog, float gdw,
-                      float gdr, float t98, DWORD now) {
+static void st_update(int gv, float wait, float recov, float cd, int c60, int c64,
+                      float prog, float gdw, float gdr, float t98, DWORD now) {
     int prev = g_st.gv, had = g_st.have;
 
     /* 上限自适应：默认按 9 次（900）显示，一旦读到更大的格挡值，
@@ -658,10 +661,13 @@ static void st_update(int gv, float wait, float recov, float cd, float prog, flo
     float prevWait = g_st.wait;
     float prevRecov = g_st.recov;
     float prevCd = g_st.cd;
+    int prevC60 = g_st.c60, prevC64 = g_st.c64;
 
     g_st.wait = wait;
     g_st.recov = recov;
     g_st.cd = cd;
+    g_st.c60 = c60;
+    g_st.c64 = c64;
     g_st.prog = prog;
     g_st.gdw  = gdw;
     g_st.gdr  = gdr;
@@ -713,10 +719,24 @@ static void st_update(int gv, float wait, float recov, float cd, float prog, flo
     }
 
     /* 受伤（训练场形态）：被打时 cd98 从 <=0 跳到 ~9、gv 被清零、wait 不重置、
-       recov 不跳 600（只走 12->0->12 的空闲循环）。精防的 wait 钉在 180.0，所以排除 wait>=179.5。 */
+       recov 不跳 600（只走 12->0->12 的空闲循环）。精防的 wait 钉在 180.0，所以排除 wait>=179.5。
+       闪避成功 / 挡手里剑 也长这样，区别在 +0x6C60/+0x6C64：挨打时这两个计数被改写
+       （02:22 日志 4 次挨打全变、2 次闪避 + 1 次挡手里剑全不动；02:15 日志 3 次挨打全变、
+       2 次闪避 + 1 次挡手里剑全不动）。所以要求 c64 变了（或 c60 掉了）才算受伤。 */
+    int cMoved = (c64 != prevC64) || (c60 < prevC60 - 10);
+    int cdJump = (cd - prevCd) > 3.0f && cd >= 7.0f && cd <= 12.0f;
     int dmg = 0;
-    if (had && !gvUp && !brk && !waitReset && (cd - prevCd) > 3.0f && cd >= 7.0f && cd <= 12.0f && wait < 179.5f)
-        dmg = 1;
+    if (had && !gvUp && !brk && !waitReset && wait < 179.5f) {
+        if (cdJump) {
+            if (cMoved) dmg = 1;
+            else { g_st.dmgPend = 1; g_st.dmgPendAt = now; }
+        } else if (g_st.dmgPend) {
+            if ((now - g_st.dmgPendAt) <= 100 && cMoved) dmg = 1;
+            g_st.dmgPend = 0;
+        }
+    } else {
+        g_st.dmgPend = 0;
+    }
 
     if (brk) {
         /* 崩防窗口：wait 被写成 180 帧（3 秒），但 3 秒是回充倒计时不是硬直。
@@ -1136,7 +1156,7 @@ static void tick(void) {
         int gv; float wait, prog, gdw, gdr, t98, recov = 0.0f;
         demo_read(&gv, &wait, &prog, &gdw, &gdr, &t98);
         g_st.have = 1;
-        st_update(gv, wait, recov, 0.0f, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, 0.0f, 0, 0, prog, gdw, gdr, t98, now);
         render();
         return;
     }
@@ -1240,7 +1260,10 @@ static void tick(void) {
             wpm(g_hProc, g_readAddr + O_GV, &f, 4);
             gv = g_freezeGv;
         }
-        st_update(gv, wait, recov, cd98, prog, gdw, gdr, t98, now);
+        st_update(gv, wait, recov, cd98,
+                  *(int32_t *)(g_blk + (0x6C60 - BASE_OFF)),
+                  *(int32_t *)(g_blk + (0x6C64 - BASE_OFF)),
+                  prog, gdw, gdr, t98, now);
         if (g_log) {
             /* 附加列：受伤/闪避/精防在原来的列上长得一样，多记几个可疑字段用来区分 */
             int32_t bac = 0;
