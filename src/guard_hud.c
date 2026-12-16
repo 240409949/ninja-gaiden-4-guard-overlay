@@ -543,10 +543,27 @@ static void hook_poll(void) {
 
 /* ------------------------------------------------------------- 状态机 */
 
+/* 最近 8 条状态事件（tick + 英文标签），F4/F11 打标时一起写进日志：
+   按键晚了一两秒也能看出当时最近发生的是崩防还是受伤 */
+static DWORD       g_evT[8];
+static const char *g_evTag[8];
+static int         g_evHead = 0, g_evCnt = 0;
+
 static void st_fire(const wchar_t *s, DWORD now, DWORD dur) {
     wcsncpy(g_st.ev, s, 39);
     g_st.ev[39] = 0;
     g_st.evUntil = now + dur;
+    const char *tag = NULL;
+    if      (s[0] == L'崩') tag = "BRK";   /* 崩防 */
+    else if (s[0] == L'受') tag = "HIT";   /* 受伤 */
+    else if (s[0] == L'格') tag = "BLK";   /* 格挡 */
+    else if (s[0] == L'恢') tag = "REC";   /* 恢复 */
+    if (tag) {
+        g_evT[g_evHead]   = now;
+        g_evTag[g_evHead] = tag;
+        g_evHead = (g_evHead + 1) % 8;
+        if (g_evCnt < 8) g_evCnt++;
+    }
 }
 
 static int st_remaining(void) {
@@ -1252,8 +1269,15 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             render();
         } else if (wp == HOTKEY_MARK || wp == HOTKEY_MARK2) {
             if (g_log) {
-                fprintf(g_log, "#MARK,%lu,%d\n",
-                        (unsigned long)GetTickCount(), g_st.have ? g_st.gv : -1);
+                DWORD mk = GetTickCount();
+                fprintf(g_log, "#MARK,%lu,%d,hist=",
+                        (unsigned long)mk, g_st.have ? g_st.gv : -1);
+                for (int k = 0; k < g_evCnt; ++k) {
+                    int idx = (g_evHead - g_evCnt + k + 8) % 8;
+                    fprintf(g_log, "%s%lu:%s", k ? ";" : "",
+                            (unsigned long)g_evT[idx], g_evTag[idx]);
+                }
+                fprintf(g_log, "\n");
                 fflush(g_log);
                 st_fire(L"已打标记", GetTickCount(), 900);
             } else {
