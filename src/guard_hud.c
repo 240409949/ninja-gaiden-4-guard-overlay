@@ -324,6 +324,10 @@ static int      g_candCnt = 0;
 static int      g_baseStale  = 0;
 static uint32_t g_sigLast    = 0;
 static DWORD    g_sigAt      = 0;
+/* 暂停菜单里所有字段都会冻结（和"残留旧对象"同一个现象）。暂停时崩防窗口的
+   倒计时不能走墙钟，否则暂停 0.85 秒窗口就自己过期了。 */
+static int      g_paused     = 0;
+static DWORD    g_prevTick   = 0;
 static uint64_t g_switchCand = 0;
 static int      g_switchN    = 0;
 
@@ -1171,8 +1175,20 @@ static void tick(void) {
             g_sigLast = h;
             g_sigAt = now;
             g_baseStale = 0;
+            g_paused = 0;
         } else if (g_sigAt && (now - g_sigAt) > 2500) {
             g_baseStale = 1;
+        } else if (g_sigAt && (now - g_sigAt) > 150) {
+            g_paused = 1;
+        }
+    }
+    /* 暂停期间把崩防窗口的截止时间往后顺延，恢复后接着倒数 */
+    {
+        DWORD dt = g_prevTick ? (now - g_prevTick) : 0;
+        g_prevTick = now;
+        if (g_paused && g_st.gdUntil && dt > 0 && dt < 500) {
+            g_st.gdUntil += dt;
+            g_st.gdStart += dt;          /* 封顶用的是 gdStart + gdTotal，一起顺延 */
         }
     }
 
