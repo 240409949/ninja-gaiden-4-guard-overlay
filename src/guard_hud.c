@@ -66,6 +66,9 @@ static wchar_t g_target[80] = L"NINJAGAIDEN4-Steam.exe";
 static const uint32_t BASE_OFF = 0x5F00;
 static const uint32_t SPAN     = 0x2400;
 
+/* 崩防窗口上限（秒）：实测崩防后最快 0.859s 又能挡 */
+#define GD_WINDOW_MAX 0.85f
+
 static const uint32_t O_PROG = 0x5F34 - BASE_OFF;   /* 0x034 */
 static const uint32_t O_GDW  = 0x5F38 - BASE_OFF;   /* 0x038 */
 static const uint32_t O_GDR  = 0x5F3C - BASE_OFF;   /* 0x03C */
@@ -656,11 +659,12 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
     int recovJump = (recov - prevRecov) > 100.0f;      /* 受击恢复计时器起跳 */
 
     if (dropped && waitReset) {
-        /* 崩防时长：wait 被写成 180 帧，随游戏帧数往下数（约 3 秒）。
+        /* 崩防窗口：wait 被写成 180 帧（3 秒），但 3 秒是回充倒计时不是硬直。
+           36 次崩防样本里最早再次成功格挡出现在 859ms 之后，所以封顶 0.85 秒。
            慢动作/暂停时帧率不是 60，所以按 wait/g_fps 换算。 */
         float secs = wait / g_fps;
         if (secs < 0.2f) secs = 0.2f;
-        if (secs > 3.0f) secs = 3.0f;
+        if (secs > GD_WINDOW_MAX) secs = GD_WINDOW_MAX;
         g_st.gdStart = now;
         g_st.gdUntil = now + (DWORD)(secs * 1000.0f);
         g_st.gdTotal = secs;
