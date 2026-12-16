@@ -17,7 +17,7 @@
  *
  * build : build.bat (MSVC x64)
  * usage : NG4GuardHUD.exe [--demo] [--log] [--max <blocks>] [--target <exe>]
- * keys  : drag to move / F4 or F11 marker / F7 click-through / F8 rescan / F9 quit
+ * keys  : F4 marker / F5 click-through / F6 topmost / F7 relocate / F8 quit
  * ==========================================================================*/
 
 #define WIN32_LEAN_AND_MEAN
@@ -55,7 +55,6 @@ using namespace Gdiplus;
 #define HOTKEY_RESET  5
 #define HOTKEY_TOP    6
 #define HOTKEY_MARK   7
-#define HOTKEY_MARK2  8
 #define TIMER_TICK   1
 #define TIMER_SLOW   2
 
@@ -113,7 +112,7 @@ static int  g_grabDX = 0, g_grabDY = 0;
 static int  g_click_through = 0;
 static int  g_demo = 0;
 static int  g_want_log = 0;
-static int  g_hkOk[10];          /* RegisterHotKey 结果，写进日志排查热键被抢 */
+static int  g_hkOk[8];          /* RegisterHotKey 结果，写进日志排查热键被抢 */
 
 /* 绘制 */
 static HDC     g_memDC = NULL;
@@ -543,7 +542,7 @@ static void hook_poll(void) {
 
 /* ------------------------------------------------------------- 状态机 */
 
-/* 最近 8 条状态事件（tick + 英文标签），F4/F11 打标时一起写进日志：
+/* 最近 8 条状态事件（tick + 英文标签），F4 打标时一起写进日志：
    按键晚了一两秒也能看出当时最近发生的是崩防还是受伤 */
 static DWORD       g_evT[8];
 static const char *g_evTag[8];
@@ -1007,10 +1006,10 @@ static void open_log_if_needed(void) {
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
         fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining\n");
-        fprintf(g_log, "#HK ct=%d regrab=%d quit=%d freeze=%d reset=%d top=%d mark=%d mark2=%d\n",
-                g_hkOk[HOTKEY_CT], g_hkOk[HOTKEY_REGRAB], g_hkOk[HOTKEY_QUIT],
-                g_hkOk[HOTKEY_FREEZE], g_hkOk[HOTKEY_RESET], g_hkOk[HOTKEY_TOP],
-                g_hkOk[HOTKEY_MARK], g_hkOk[HOTKEY_MARK2]);
+        fprintf(g_log, "#HK mark=%d ct=%d top=%d regrab=%d quit=%d freeze=%d reset=%d\n",
+                g_hkOk[HOTKEY_MARK], g_hkOk[HOTKEY_CT], g_hkOk[HOTKEY_TOP],
+                g_hkOk[HOTKEY_REGRAB], g_hkOk[HOTKEY_QUIT],
+                g_hkOk[HOTKEY_FREEZE], g_hkOk[HOTKEY_RESET]);
     }
 }
 
@@ -1267,7 +1266,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             st_fire(g_topmost ? L"置顶开" : L"置顶关", GetTickCount(), 900);
             render();
-        } else if (wp == HOTKEY_MARK || wp == HOTKEY_MARK2) {
+        } else if (wp == HOTKEY_MARK) {
             if (g_log) {
                 DWORD mk = GetTickCount();
                 fprintf(g_log, "#MARK,%lu,%d,hist=",
@@ -1316,13 +1315,13 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) DestroyWindow(h);
-        else if (wp == VK_F7) SendMessageW(h, WM_HOTKEY, HOTKEY_CT, 0);
-        else if (wp == VK_F8) SendMessageW(h, WM_HOTKEY, HOTKEY_REGRAB, 0);
-        else if (wp == VK_F5) SendMessageW(h, WM_HOTKEY, HOTKEY_FREEZE, 0);
-        else if (wp == VK_F6) SendMessageW(h, WM_HOTKEY, HOTKEY_RESET, 0);
-        else if (wp == VK_F10) SendMessageW(h, WM_HOTKEY, HOTKEY_TOP, 0);
         else if (wp == VK_F4) SendMessageW(h, WM_HOTKEY, HOTKEY_MARK, 0);
-        else if (wp == VK_F11) SendMessageW(h, WM_HOTKEY, HOTKEY_MARK2, 0);
+        else if (wp == VK_F5) SendMessageW(h, WM_HOTKEY, HOTKEY_CT, 0);
+        else if (wp == VK_F6) SendMessageW(h, WM_HOTKEY, HOTKEY_TOP, 0);
+        else if (wp == VK_F7) SendMessageW(h, WM_HOTKEY, HOTKEY_REGRAB, 0);
+        else if (wp == VK_F8) SendMessageW(h, WM_HOTKEY, HOTKEY_QUIT, 0);
+        else if (wp == VK_F9) SendMessageW(h, WM_HOTKEY, HOTKEY_FREEZE, 0);
+        else if (wp == VK_F10) SendMessageW(h, WM_HOTKEY, HOTKEY_RESET, 0);
         return 0;
 
     case WM_DESTROY:
@@ -1452,14 +1451,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     init_fonts();
     if (!create_window()) return 1;
 
-    g_hkOk[HOTKEY_CT]     = RegisterHotKey(g_hwnd, HOTKEY_CT,     MOD_NOREPEAT, VK_F7) ? 1 : 0;
-    g_hkOk[HOTKEY_REGRAB] = RegisterHotKey(g_hwnd, HOTKEY_REGRAB, MOD_NOREPEAT, VK_F8) ? 1 : 0;
-    g_hkOk[HOTKEY_QUIT]   = RegisterHotKey(g_hwnd, HOTKEY_QUIT,   MOD_NOREPEAT, VK_F9) ? 1 : 0;
-    g_hkOk[HOTKEY_FREEZE] = RegisterHotKey(g_hwnd, HOTKEY_FREEZE, MOD_NOREPEAT, VK_F5) ? 1 : 0;
-    g_hkOk[HOTKEY_RESET]  = RegisterHotKey(g_hwnd, HOTKEY_RESET,  MOD_NOREPEAT, VK_F6) ? 1 : 0;
-    g_hkOk[HOTKEY_TOP]    = RegisterHotKey(g_hwnd, HOTKEY_TOP,    MOD_NOREPEAT, VK_F10) ? 1 : 0;
+    /* 键位按用途连续编号：F4 标记 / F5 穿透 / F6 置顶 / F7 重定位 / F8 退出
+       F9 冻结、F10 清零（仅 --debug） */
     g_hkOk[HOTKEY_MARK]   = RegisterHotKey(g_hwnd, HOTKEY_MARK,   MOD_NOREPEAT, VK_F4) ? 1 : 0;
-    g_hkOk[HOTKEY_MARK2]  = RegisterHotKey(g_hwnd, HOTKEY_MARK2,  MOD_NOREPEAT, VK_F11) ? 1 : 0;
+    g_hkOk[HOTKEY_CT]     = RegisterHotKey(g_hwnd, HOTKEY_CT,     MOD_NOREPEAT, VK_F5) ? 1 : 0;
+    g_hkOk[HOTKEY_TOP]    = RegisterHotKey(g_hwnd, HOTKEY_TOP,    MOD_NOREPEAT, VK_F6) ? 1 : 0;
+    g_hkOk[HOTKEY_REGRAB] = RegisterHotKey(g_hwnd, HOTKEY_REGRAB, MOD_NOREPEAT, VK_F7) ? 1 : 0;
+    g_hkOk[HOTKEY_QUIT]   = RegisterHotKey(g_hwnd, HOTKEY_QUIT,   MOD_NOREPEAT, VK_F8) ? 1 : 0;
+    g_hkOk[HOTKEY_FREEZE] = RegisterHotKey(g_hwnd, HOTKEY_FREEZE, MOD_NOREPEAT, VK_F9) ? 1 : 0;
+    g_hkOk[HOTKEY_RESET]  = RegisterHotKey(g_hwnd, HOTKEY_RESET,  MOD_NOREPEAT, VK_F10) ? 1 : 0;
 
     if (g_demo) {
         g_demoT0 = GetTickCount();
