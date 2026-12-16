@@ -691,22 +691,24 @@ static void st_update(int gv, float wait, float recov, float cd, float prog, flo
        3) waitReset 但这一帧 recov 还没动 —— 精防长这样（recov 12.0 纹丝不动、wait 钉在 180.0），
           挂起一帧：下一帧 recov 动了才算崩防，没动就是精防，忽略 */
     int recovDown = (prevRecov - recov) > 0.01f;
+    /* wait 被重置后是 179.0（崩防，立刻开始倒数）还是钉在 180.0（精防，防御保持住） */
+    int waitPinned = wait >= 179.5f;
     int brk = 0;
     if (had && !gvUp) {
-        if (waitReset && recovMoved) brk = 1;
+        if (waitReset && !waitPinned) brk = 1;
         else if (recovJump && !waitReset && recov < 599.5f) brk = 1;
         /* wait 本来就是 180（连续格挡后被打穿）：gv 降 + wait 仍 >170 + recov 往下走 */
-        else if (dropped && recovDown && recov < 400.0f && wait > 170.0f) brk = 1;
+        else if (dropped && recovDown && recov < 400.0f && wait > 170.0f && !waitPinned) brk = 1;
     }
-    if (had && !gvUp && !recovMoved && !recovJump &&
-        (waitReset || (dropped && wait > 170.0f))) {
+    if (had && !gvUp && waitReset && waitPinned) {
+        /* 重置回 180.0：可能是采样刚好落在崩防那一帧，也可能是精防。挂起看下一帧：
+           wait 开始走了（<179.5）才是崩防，仍钉在 180.0 就是精防，忽略 */
         if (!g_st.brkPend) {
             g_st.brkPend = 1;
-            g_st.brkPendRecov = recov;
             g_st.brkPendAt = now;
         }
     } else if (g_st.brkPend) {
-        if (recovMoved && (now - g_st.brkPendAt) < 200) brk = 1;
+        if (!gvUp && wait < 179.5f && (now - g_st.brkPendAt) < 120) brk = 1;
         g_st.brkPend = 0;
     }
 
