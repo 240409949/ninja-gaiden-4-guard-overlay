@@ -1049,7 +1049,7 @@ static void open_log_if_needed(void) {
         fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
-        fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining,bac,cd9c,c60,c64,c164\n");
+        fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining,bac,cd9c,c60,c64,c164,hp\n");
         fprintf(g_log, "#HK mark=%d ct=%d top=%d regrab=%d quit=%d freeze=%d reset=%d\n",
                 g_hkOk[HOTKEY_MARK], g_hkOk[HOTKEY_CT], g_hkOk[HOTKEY_TOP],
                 g_hkOk[HOTKEY_REGRAB], g_hkOk[HOTKEY_QUIT],
@@ -1245,13 +1245,14 @@ static void tick(void) {
             /* 附加列：受伤/闪避/精防在原来的列上长得一样，多记几个可疑字段用来区分 */
             int32_t bac = 0;
             rpm(g_hProc, g_base + 0xBAC, &bac, 4);
-            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d,%d,%.2f,%d,%d,%d\n",
+            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d,%d,%.2f,%d,%d,%d,%.2f\n",
                     (unsigned long)now, gv, act, wait, recov, cd98, prog, gdw, gdr,
                     st_remaining(), bac,
                     *(float *)(g_blk + (0x6C9C - BASE_OFF)),
                     *(int32_t *)(g_blk + (0x6C60 - BASE_OFF)),
                     *(int32_t *)(g_blk + (0x6C64 - BASE_OFF)),
-                    *(int32_t *)(g_blk + (0x8164 - BASE_OFF)));
+                    *(int32_t *)(g_blk + (0x8164 - BASE_OFF)),
+                    *(float *)(g_blk + (0x6C28 - BASE_OFF)));   /* HP */
             fflush(g_log);
         }
     } else {
