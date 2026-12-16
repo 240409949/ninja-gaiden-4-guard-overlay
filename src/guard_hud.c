@@ -590,7 +590,10 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
        正常恢复的序列是 wait 从 180 一路数到 0，然后 GV 才减 100。
        实测 gdw / prog 这两个字段全程为 0，不能用。 */
     if (had && gv == 0 && prev >= 100) {
-        if (prevWait > 20.0f || (prev - gv) >= 200) {
+        /* 精防成功也会把 GV 重置为满，但同时会把 wait 重置成 180。
+           只有 wait 停在中间不动（没被重置）才是被打穿。 */
+        int waitReset = (wait > prevWait + 5.0f);
+        if (!waitReset && (prevWait > 20.0f || (prev - gv) >= 200)) {
             /* 崩防时长不猜：格挡函数在被打穿时把 +0x6C6C 写成 180 帧
                （DMG_RECOVERY_WAIT 的另一条分支，见 exe+0x555C9A）。
                取不到这个值时才退回 3 秒。 */
@@ -622,7 +625,7 @@ static void st_update(int gv, float wait, float recov, float prog, float gdw,
     g_st.lastChange = now;
     if (wait > 1.0f) g_st.interval = wait;
 
-    if (gv == 0 && prev >= g_st.unit * 3) {
+    if (gv == 0 && prev >= g_st.unit * 3 && wait <= prevWait + 5.0f) {
         st_fire(L"崩防", now, 1800);
     } else if (d >= g_st.unit) {
         wchar_t s[40];
