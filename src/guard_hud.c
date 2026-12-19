@@ -383,9 +383,10 @@ static void hook_install(void) {
 
     /* cave 布局：+0x00 rsi(玩家对象)  +0x08 [r14+0x16c] qword(受击数据两字段)
                   +0x10 r14(受击数据对象指针) +0x18 rbx(本次格挡消耗)
-                  +0x20 [r14+0x194] dword(强攻击标志，负=强攻)  +0x30 起是 trampoline 代码 */
+                  +0x20 [r14+0x194] dword(强攻击标志，负=强攻)
+                  +0x28 r15d(格挡上限，400+100×守护之极意等级)  +0x40 起是 trampoline 代码 */
     uint64_t slot = (uint64_t)(uintptr_t)cave;
-    uint64_t code = slot + 0x30;
+    uint64_t code = slot + 0x40;
     BYTE tramp[80];
     int n = 0;
     tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], rsi */
@@ -408,6 +409,9 @@ static void hook_install(void) {
     memcpy(tramp + n, &d, 4); n += 4;
     tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x1D;   /* mov [rip+d], rbx -> slot+0x18 */
     d = (int32_t)((slot + 0x18) - (code + n + 4));
+    memcpy(tramp + n, &d, 4); n += 4;
+    tramp[n++] = 0x4C; tramp[n++] = 0x89; tramp[n++] = 0x3D;   /* mov [rip+d], r15 -> slot+0x28 */
+    d = (int32_t)((slot + 0x28) - (code + n + 4));
     memcpy(tramp + n, &d, 4); n += 4;
     memcpy(tramp + n, HOOK_ORIG, HOOK_LEN); n += HOOK_LEN;
     tramp[n++] = 0xE9;                                          /* jmp hook+13 */
@@ -1308,11 +1312,15 @@ static void tick(void) {
         }
         /* 调试：钩子里存下的受击数据两字段（仅玩家自己格挡时记，变了才写一行） */
         {
-            uint64_t cv[5] = {0, 0, 0, 0, 0};
+            uint64_t cv[6] = {0, 0, 0, 0, 0, 0};
             if (g_cave && rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, cv, sizeof(cv)) &&
                 cv[0] == g_base) {
                 g_hookCost = (int)(uint32_t)cv[3];
                 g_hookA194 = (int)(uint32_t)cv[4];
+                /* 格挡上限直接读 r15d（格挡函数每次调用都会按技能重算） */
+                int cap = (int)(uint32_t)cv[5];
+                if (!g_forceMax && cap >= 400 && cap <= GV_HARD_MAX && (cap % 100) == 0)
+                    g_st.max = cap;
                 if (g_log && (cv[1] != g_lastAtk || g_hookCost != g_lastCost || g_hookA194 != g_lastA194)) {
                     g_lastAtk = cv[1];
                     g_lastCost = g_hookCost;
