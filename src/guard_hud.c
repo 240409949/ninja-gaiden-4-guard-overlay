@@ -1142,7 +1142,7 @@ static void open_log_if_needed(void) {
         fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                 (unsigned long long)g_base,
                 (unsigned long long)g_imageBase);
-        fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining,bac,cd9c,c60,c64,c164,hp,m24d4,m1188,m7f0\n");
+        fprintf(g_log, "t_ms,gv,act,wait,recov,cd98,prog,gdwait,gdr,remaining,bac,cd9c,c60,c64,c164,hp,m24d4,m1188,m7f0,m6d4c,m6d54,m148,m14c,m150,m9848,m98d4\n");
         fprintf(g_log, "#HK mark=%d ct=%d top=%d regrab=%d quit=%d freeze=%d reset=%d\n",
                 g_hkOk[HOTKEY_MARK], g_hkOk[HOTKEY_CT], g_hkOk[HOTKEY_TOP],
                 g_hkOk[HOTKEY_REGRAB], g_hkOk[HOTKEY_QUIT],
@@ -1385,7 +1385,15 @@ static void tick(void) {
             rpm(g_hProc, g_base + 0x24D4, &m24d4, 4);
             rpm(g_hProc, g_base + 0x1188, &m1188, 4);
             rpm(g_hProc, g_base + 0x7F0,  &m7f0,  4);
-            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d,%d,%.2f,%d,%d,%d,%.2f,%.3f,%.3f,%d\n",
+            int32_t v6d4c=0,v6d54=0,v148=0,v14c=0,v150=0,v9848=0,v98d4=0;
+            rpm(g_hProc, g_base + 0x6D4C, &v6d4c, 4);
+            rpm(g_hProc, g_base + 0x6D54, &v6d54, 4);
+            rpm(g_hProc, g_base + 0x148,  &v148,  4);
+            rpm(g_hProc, g_base + 0x14C,  &v14c,  4);
+            rpm(g_hProc, g_base + 0x150,  &v150,  4);
+            rpm(g_hProc, g_base + 0x9848, &v9848, 4);
+            rpm(g_hProc, g_base + 0x98D4, &v98d4, 4);
+            fprintf(g_log, "%lu,%d,%d,%.2f,%.2f,%.2f,%.4f,%.2f,%.6f,%d,%d,%.2f,%d,%d,%d,%.2f,%.3f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d\n",
                     (unsigned long)now, gv, act, wait, recov, cd98, prog, gdw, gdr,
                     st_remaining(), bac,
                     *(float *)(g_blk + (0x6C9C - BASE_OFF)),
@@ -1393,7 +1401,8 @@ static void tick(void) {
                     *(int32_t *)(g_blk + (0x6C64 - BASE_OFF)),
                     *(int32_t *)(g_blk + (0x8164 - BASE_OFF)),
                     *(float *)(g_blk + (0x6C28 - BASE_OFF)),    /* HP */
-                    m24d4, m1188, m7f0);
+                    m24d4, m1188, m7f0,
+                    v6d4c, v6d54, v148, v14c, v150, v9848, v98d4);
             fflush(g_log);
         }
     } else {
