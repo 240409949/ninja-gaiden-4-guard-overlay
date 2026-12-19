@@ -349,7 +349,7 @@ static DWORD g_blkDumpAt = 0; static int g_blkDumpN = 0;
 
 static void dump_snap(const char *tag, DWORD t0, int ms) {
     if (!g_hProc || !g_base) return;
-    static BYTE buf[0x20000];
+    static BYTE buf[0x40000];
     if (!rpm(g_hProc, g_base, buf, sizeof(buf))) return;
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     exe_dir(dir, MAX_PATH);
