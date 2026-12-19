@@ -790,6 +790,13 @@ static void st_update(int gv, float wait, float recov, float cd, int c60, int c6
         g_st.dmgPend = 0;
     }
 
+    /* 受伤并重置次数（gv 被清零、recov 跳到 600）：立刻结束崩防显示，
+       不显示崩防字样也不画崩防进度条 */
+    if (had && gv == 0 && prev > 0 && recovJump && recov >= 599.5f) {
+        brk = 0;
+        g_st.gdUntil = 0;
+        g_st.gdFromGame = 0;
+    }
     if (brk) {
         g_brkDumpAt = now; g_brkDumpN = 0;      /* 开始拍崩防快照 */
         /* 自动识别格挡上限（不用 --max）：非强攻的崩防一定是 gv+消耗 越了上限。
