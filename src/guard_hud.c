@@ -342,6 +342,24 @@ static DWORD    g_prevTick   = 0;
 static uint64_t g_switchCand = 0;
 static int      g_switchN    = 0;
 
+/* ---- 崩防硬直实验：崩防 / 普通格挡后按延迟拍玩家对象整块快照 ----
+   用来离线对比，找只在崩防窗口内变化的字段（硬直计时器/输入锁定） */
+static DWORD g_brkDumpAt = 0; static int g_brkDumpN = 0;
+static DWORD g_blkDumpAt = 0; static int g_blkDumpN = 0;
+
+static void dump_snap(const char *tag, DWORD t0, int ms) {
+    if (!g_hProc || !g_base) return;
+    static BYTE buf[0x20000];
+    if (!rpm(g_hProc, g_base, buf, sizeof(buf))) return;
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    exe_dir(dir, MAX_PATH);
+    _snwprintf(path, MAX_PATH, L"%s\\logs\\snap_%S_%lu_%d.bin",
+               dir, tag, (unsigned long)t0, ms);
+    path[MAX_PATH - 1] = 0;
+    FILE *f = _wfopen(path, L"wb");
+    if (f) { fwrite(buf, 1, sizeof(buf), f); fclose(f); }
+}
+
 static int  addr_looks_valid(uint64_t a);
 static void open_log_if_needed(void);
 
@@ -773,6 +791,7 @@ static void st_update(int gv, float wait, float recov, float cd, int c60, int c6
     }
 
     if (brk) {
+        g_brkDumpAt = now; g_brkDumpN = 0;      /* 开始拍崩防快照 */
         /* 自动识别格挡上限（不用 --max）：非强攻的崩防一定是 gv+消耗 越了上限。
            上限 = 400 + 100×已学守护之极意等级数（恒为 100 的倍数），
            所以 上限 = gv_before + cost。强攻打穿（attack[0x194]<0）和精防路径
@@ -839,6 +858,7 @@ static void st_update(int gv, float wait, float recov, float cd, int c60, int c6
     } else if (dmg || (recovJump && recov >= 599.5f)) {
         st_fire(L"受伤", now, 1500);
     } else if (d >= g_st.unit) {
+        g_blkDumpAt = now; g_blkDumpN = 0;      /* 普通格挡也拍一组做对照 */
         wchar_t s[40];
         _snwprintf(s, 40, L"格挡 +%d", d);
         s[39] = 0;
@@ -1342,6 +1362,20 @@ static void tick(void) {
                   *(int32_t *)(g_blk + (0x6C60 - BASE_OFF)),
                   *(int32_t *)(g_blk + (0x6C64 - BASE_OFF)),
                   prog, gdw, gdr, t98, now);
+        if (g_log && g_base) {
+            static const int brkOffs[] = { 0, 200, 500, 1000, 1500, 2500 };
+            static const int blkOffs[] = { 0, 200, 500 };
+            if (g_brkDumpAt && g_brkDumpN < (int)(sizeof(brkOffs)/sizeof(brkOffs[0])) &&
+                (int)(now - g_brkDumpAt) >= brkOffs[g_brkDumpN]) {
+                dump_snap("BRK", g_brkDumpAt, brkOffs[g_brkDumpN]);
+                if (++g_brkDumpN >= (int)(sizeof(brkOffs)/sizeof(brkOffs[0]))) g_brkDumpAt = 0;
+            }
+            if (g_blkDumpAt && g_blkDumpN < (int)(sizeof(blkOffs)/sizeof(blkOffs[0])) &&
+                (int)(now - g_blkDumpAt) >= blkOffs[g_blkDumpN]) {
+                dump_snap("BLK", g_blkDumpAt, blkOffs[g_blkDumpN]);
+                if (++g_blkDumpN >= (int)(sizeof(blkOffs)/sizeof(blkOffs[0]))) g_blkDumpAt = 0;
+            }
+        }
         if (g_log) {
             /* 附加列：受伤/闪避/精防在原来的列上长得一样，多记几个可疑字段用来区分 */
             int32_t bac = 0;
