@@ -318,6 +318,7 @@ static void *g_cave        = NULL;
 static uint64_t g_lastAtk  = 0;   /* 上次记录的 [r14+0x16c] qword */
 static int      g_hookCost = 0;   /* 最近一次玩家格挡的消耗（rbx） */
 static int      g_hookA194 = 0;   /* 最近一次玩家格挡的 attack[0x194] */
+static int      g_lastA194 = 0, g_lastCost = 0;
 static DWORD g_hookRetryAt  = 0;
 static int   g_hookArmed    = 0;
 
@@ -1304,8 +1305,10 @@ static void tick(void) {
                 cv[0] == g_base) {
                 g_hookCost = (int)(uint32_t)cv[3];
                 g_hookA194 = (int)(uint32_t)cv[4];
-                if (g_log && cv[1] != g_lastAtk) {
+                if (g_log && (cv[1] != g_lastAtk || g_hookCost != g_lastCost || g_hookA194 != g_lastA194)) {
                     g_lastAtk = cv[1];
+                    g_lastCost = g_hookCost;
+                    g_lastA194 = g_hookA194;
                     fprintf(g_log, "#ATK,%lu,%d,%d,%llX,cost=%d,a194=%d\n",
                             (unsigned long)now,
                             (int32_t)(uint32_t)(cv[1] & 0xffffffffu),
