@@ -92,6 +92,7 @@ static const Color C_WARN  (255, 240, 160, 32);
 static const Color C_DANGER(255, 229, 72, 77);
 static const Color C_ACCENT(255, 76, 154, 255);
 static const Color C_TRACK (255, 26, 32, 40);
+static const Color C_DISABLED(255, 52, 58, 68);   /* 超出上限的格：灰掉 */
 static const Color C_SHADOW(70, 0, 0, 0);
 
 /* 布局 */
@@ -989,19 +990,26 @@ static void draw_frame(void) {
                  C_DIM, StringAlignmentNear, StringAlignmentCenter);
     }
 
-    /* ---- 9 格连续填充条 ---- */
+    /* ---- 连续填充条：固定至少 9 格，超过上限的格灰掉、只填前 n 格 ---- */
     {
+        int total = n;
+        if (total < DEF_MAX / DEF_UNIT) total = DEF_MAX / DEF_UNIT;
         float bw  = W - PAD * 2.0f;
         float gap = 3.0f;
-        float cw  = (bw - gap * (n - 1)) / (float)n;
+        float cw  = (bw - gap * (total - 1)) / (float)total;
         float y0  = 80.0f, y1 = y0 + 18.0f;
         float part = online ? st_partial() : 0.0f;
 
         SolidBrush bt(C_TRACK);
         SolidBrush bf(barCol);
+        SolidBrush bd(C_DISABLED);
 
-        for (int i = 0; i < n; ++i) {
+        for (int i = 0; i < total; ++i) {
             float x0 = PAD + i * (cw + gap);
+            if (i >= n) {                  /* 超过上限：灰色、不参与填充 */
+                fill_round(g, &bd, RectF(x0, y0, cw, y1 - y0), 3.0f);
+                continue;
+            }
             fill_round(g, &bt, RectF(x0, y0, cw, y1 - y0), 3.0f);
             if (gd) continue;              /* 崩防中格挡槽不可用，只留空轨 */
             float f;
