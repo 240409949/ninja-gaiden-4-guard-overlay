@@ -316,6 +316,8 @@ static const BYTE HOOK_ORIG[HOOK_LEN] = {
 
 static void *g_cave        = NULL;
 static uint64_t g_lastAtk  = 0;   /* 上次记录的 [r14+0x16c] qword */
+static int      g_hookCost = 0;   /* 最近一次玩家格挡的消耗（rbx） */
+static int      g_hookA194 = 0;   /* 最近一次玩家格挡的 attack[0x194] */
 static DWORD g_hookRetryAt  = 0;
 static int   g_hookArmed    = 0;
 
@@ -378,10 +380,11 @@ static void hook_install(void) {
     }
 
     /* cave 布局：+0x00 rsi(玩家对象)  +0x08 [r14+0x16c] qword(受击数据两字段)
-                  +0x10 r14(受击数据对象指针)   +0x20 起是 trampoline 代码 */
+                  +0x10 r14(受击数据对象指针) +0x18 rbx(本次格挡消耗)
+                  +0x20 [r14+0x194] dword(强攻击标志，负=强攻)  +0x30 起是 trampoline 代码 */
     uint64_t slot = (uint64_t)(uintptr_t)cave;
-    uint64_t code = slot + 0x20;
-    BYTE tramp[64];
+    uint64_t code = slot + 0x30;
+    BYTE tramp[80];
     int n = 0;
     tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], rsi */
     int32_t d = (int32_t)(slot - (code + n + 4));
@@ -392,9 +395,17 @@ static void hook_install(void) {
     tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x05;   /* mov [rip+d], rax -> slot+8 */
     d = (int32_t)((slot + 8) - (code + n + 4));
     memcpy(tramp + n, &d, 4); n += 4;
+    {   static const BYTE m[] = {0x41,0x8B,0x86,0x94,0x01,0x00,0x00}; /* mov eax,[r14+0x194] */
+        memcpy(tramp + n, m, 7); n += 7; }
+    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x05;   /* mov [rip+d], rax -> slot+0x20 */
+    d = (int32_t)((slot + 0x20) - (code + n + 4));
+    memcpy(tramp + n, &d, 4); n += 4;
     tramp[n++] = 0x58;                                          /* pop rax */
     tramp[n++] = 0x4C; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], r14 -> slot+0x10 */
     d = (int32_t)((slot + 0x10) - (code + n + 4));
+    memcpy(tramp + n, &d, 4); n += 4;
+    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x1D;   /* mov [rip+d], rbx -> slot+0x18 */
+    d = (int32_t)((slot + 0x18) - (code + n + 4));
     memcpy(tramp + n, &d, 4); n += 4;
     memcpy(tramp + n, HOOK_ORIG, HOOK_LEN); n += HOOK_LEN;
     tramp[n++] = 0xE9;                                          /* jmp hook+13 */
@@ -499,6 +510,7 @@ static void hook_poll(void) {
         g_baseStale = 0;
         g_sigAt = now;
         g_st.have = 0;
+        if (!g_forceMax) g_st.max = DEF_MAX;   /* 换场景/换模式后上限重新识别 */
         if (g_log) {
             fprintf(g_log, "#BASE 0x%llX image 0x%llX\n",
                     (unsigned long long)g_base,
@@ -752,6 +764,18 @@ static void st_update(int gv, float wait, float recov, float cd, int c60, int c6
     }
 
     if (brk) {
+        /* 自动识别格挡上限（不用 --max）：非强攻的崩防一定是 gv+消耗 越了上限。
+           上限 = 400 + 100×已学守护之极意等级数（恒为 100 的倍数），
+           所以 上限 = gv_before + cost。强攻打穿（attack[0x194]<0）和精防路径
+           （没加消耗，gv 直接 -200）不算。 */
+        int cost = g_hookCost;
+        int cand = prev + cost;
+        int exp = prev + cost - 200;
+        if (exp < 0) exp = 0;
+        if (g_hookA194 >= 0 && cost > 0 && cost <= 200 && gv == exp &&
+            cand >= 400 && cand <= GV_HARD_MAX && (cand % 100) == 0) {
+            g_st.max = cand;
+        }
         /* 崩防窗口：wait 被写成 180 帧（3 秒），但 3 秒是回充倒计时不是硬直。
            36 次崩防样本里最早再次成功格挡出现在 859ms 之后，所以封顶 0.85 秒。
            慢动作/暂停时帧率不是 60，所以按 wait/g_fps 换算。 */
@@ -1274,16 +1298,22 @@ static void tick(void) {
             gv = g_freezeGv;
         }
         /* 调试：钩子里存下的受击数据两字段（仅玩家自己格挡时记，变了才写一行） */
-        if (g_log && g_cave) {
-            uint64_t cv[3] = {0, 0, 0};
-            if (rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, cv, sizeof(cv)) &&
-                cv[0] == g_base && cv[1] != g_lastAtk) {
-                g_lastAtk = cv[1];
-                fprintf(g_log, "#ATK,%lu,%d,%d,%llX\n", (unsigned long)now,
-                        (int32_t)(uint32_t)(cv[1] & 0xffffffffu),
-                        (int32_t)(uint32_t)(cv[1] >> 32),
-                        (unsigned long long)cv[2]);
-                fflush(g_log);
+        {
+            uint64_t cv[5] = {0, 0, 0, 0, 0};
+            if (g_cave && rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, cv, sizeof(cv)) &&
+                cv[0] == g_base) {
+                g_hookCost = (int)(uint32_t)cv[3];
+                g_hookA194 = (int)(uint32_t)cv[4];
+                if (g_log && cv[1] != g_lastAtk) {
+                    g_lastAtk = cv[1];
+                    fprintf(g_log, "#ATK,%lu,%d,%d,%llX,cost=%d,a194=%d\n",
+                            (unsigned long)now,
+                            (int32_t)(uint32_t)(cv[1] & 0xffffffffu),
+                            (int32_t)(uint32_t)(cv[1] >> 32),
+                            (unsigned long long)cv[2],
+                            g_hookCost, g_hookA194);
+                    fflush(g_log);
+                }
             }
         }
         st_update(gv, wait, recov, cd98,
