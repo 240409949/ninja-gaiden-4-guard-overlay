@@ -733,8 +733,11 @@ static void st_update(int gv, float wait, float recov, float cd, int c60, int c6
     int brk = 0;
     if (had && !gvUp) {
         if (waitReset && !waitPinned) brk = 1;
-        else if (recovJump && !waitReset && recov < 599.5f) brk = 1;
-        /* wait 本来就是 180（连续格挡后被打穿）：gv 降 + wait 仍 >170 + recov 往下走 */
+        /* wait 本来就是 180（连续格挡后被打穿）：recov 跳到 ~599 且 wait 仍在 170 以上。
+           注意 recov 空闲循环是 0→120（recovJump 也会成立），必须限定 recov>=590，
+           否则走路/蓄力/防御时每 2 秒闪一次崩防。 */
+        else if (recovJump && recov >= 590.0f && recov < 599.5f && wait > 170.0f) brk = 1;
+        /* 训练场形态：gv 降 + wait 仍 >170 + recov 往下走 */
         else if (dropped && recovDown && recov < 400.0f && wait > 170.0f && !waitPinned) brk = 1;
     }
     if (had && !gvUp && waitReset && waitPinned) {
