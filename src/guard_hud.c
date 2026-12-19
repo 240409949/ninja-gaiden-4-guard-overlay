@@ -960,10 +960,12 @@ static void draw_frame(void) {
     }
 
     int n      = st_cells();
-    int online = g_st.have;
-    /* 还没定位到玩家时按满槽显示：能等到定位，说明当时没在挨打。 */
+    /* 对象冻结 >2.5s（切回菜单/换场景/换角色后残留的旧对象）不算在线：
+       旧战斗的数据不能当有效次数显示（否则死狂换角后还挂着上一局的绿色 9）。
+       新战斗的第一次格挡钩子报来新对象，上限 r15d 同时到手，面板立刻恢复正确。 */
+    int online = g_st.have && !g_baseStale;
     int r      = online ? st_remaining() : n;
-    int gd     = st_guard_down();
+    int gd     = st_guard_down() && online;
 
     Color col = C_DIM;
     if (online) {
@@ -975,7 +977,7 @@ static void draw_frame(void) {
 
     /* ---- 标题行 ---- */
     {
-        const wchar_t *title = !online ? L"非战斗"
+        const wchar_t *title = !online ? (g_baseStale ? L"等待战斗" : L"非战斗")
                               : (gd ? L"崩防中" : L"格挡剩余");
         Color tc = (!online) ? C_DIM : (gd ? C_DANGER : C_DIM);
         draw_str(g, title, f_title,
@@ -1006,8 +1008,9 @@ static void draw_frame(void) {
         wchar_t s[16];
         /* 崩防时格挡值已被游戏重置为满，但角色在硬直里一次也挡不了，
            所以显示 0 而不是 9 —— 否则数字和全灭的格子互相矛盾。 */
-        if (online && gd) { wcscpy(s, L"0"); }
-        else              { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
+        if (!online)        { wcscpy(s, L"—"); }
+        else if (gd)        { wcscpy(s, L"0"); }
+        else                { _snwprintf(s, 16, L"%d", r); s[15] = 0; }
         Color c = online ? (gd ? C_DIM : col) : C_DIM;
 
         RectF nb;
@@ -1047,7 +1050,7 @@ static void draw_frame(void) {
             fill_round(g, &bt, RectF(x0, y0, cw, y1 - y0), 3.0f);
             if (gd) continue;              /* 崩防中格挡槽不可用，只留空轨 */
             float f;
-            if (!online) f = 1.0f;         /* 还没定位：满槽 */
+            if (!online) f = 0.0f;         /* 未锁定/旧对象已失效：只留空轨，不显示满槽 */
             else f = (i < r) ? 1.0f : ((i == r) ? part : 0.0f);
             if (f > 0.02f) {
                 fill_round(g, &bf, RectF(x0, y0, cw * f, y1 - y0), 3.0f);
@@ -1082,7 +1085,7 @@ static void draw_frame(void) {
         Color c = C_DIM;
         DWORD now = GetTickCount();
         if (!online) {
-            txt = g_hint;
+            txt = g_hint[0] ? g_hint : (g_baseStale ? L"等待格挡…" : L"");
             c = C_ACCENT;
         } else if (now < g_st.evUntil) {
             txt = g_st.ev;
