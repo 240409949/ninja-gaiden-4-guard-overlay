@@ -65,8 +65,8 @@ static wchar_t g_target[80] = L"NINJAGAIDEN4-Steam.exe";
 static const uint32_t BASE_OFF = 0x5F00;
 static const uint32_t SPAN     = 0x2400;
 
-/* 崩防窗口上限（秒）：实测崩防后最快 0.859s 又能挡 */
-#define GD_WINDOW_MAX 0.85f
+/* 崩防窗口上限（秒）：视频逐帧 + 游戏内计时器实测硬直约 1.6s（0:54:74 → 0:53:11 = 1.63s） */
+#define GD_WINDOW_MAX 1.6f
 
 static const uint32_t O_PROG = 0x5F34 - BASE_OFF;   /* 0x034 */
 static const uint32_t O_GDW  = 0x5F38 - BASE_OFF;   /* 0x038 */
