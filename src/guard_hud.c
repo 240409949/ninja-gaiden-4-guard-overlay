@@ -315,6 +315,7 @@ static const BYTE HOOK_ORIG[HOOK_LEN] = {
 };
 
 static void *g_cave        = NULL;
+static uint64_t g_lastAtk  = 0;   /* 上次记录的 [r14+0x16c] qword */
 static DWORD g_hookRetryAt  = 0;
 static int   g_hookArmed    = 0;
 
@@ -376,12 +377,24 @@ static void hook_install(void) {
         return;
     }
 
+    /* cave 布局：+0x00 rsi(玩家对象)  +0x08 [r14+0x16c] qword(受击数据两字段)
+                  +0x10 r14(受击数据对象指针)   +0x20 起是 trampoline 代码 */
     uint64_t slot = (uint64_t)(uintptr_t)cave;
-    uint64_t code = slot + 0x10;
-    BYTE tramp[32];
+    uint64_t code = slot + 0x20;
+    BYTE tramp[64];
     int n = 0;
     tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], rsi */
-    int32_t d = (int32_t)(slot - (code + 7));
+    int32_t d = (int32_t)(slot - (code + n + 4));
+    memcpy(tramp + n, &d, 4); n += 4;
+    tramp[n++] = 0x50;                                          /* push rax */
+    {   static const BYTE m[] = {0x49,0x8B,0x86,0x6C,0x01,0x00,0x00}; /* mov rax,[r14+0x16c] */
+        memcpy(tramp + n, m, 7); n += 7; }
+    tramp[n++] = 0x48; tramp[n++] = 0x89; tramp[n++] = 0x05;   /* mov [rip+d], rax -> slot+8 */
+    d = (int32_t)((slot + 8) - (code + n + 4));
+    memcpy(tramp + n, &d, 4); n += 4;
+    tramp[n++] = 0x58;                                          /* pop rax */
+    tramp[n++] = 0x4C; tramp[n++] = 0x89; tramp[n++] = 0x35;   /* mov [rip+d], r14 -> slot+0x10 */
+    d = (int32_t)((slot + 0x10) - (code + n + 4));
     memcpy(tramp + n, &d, 4); n += 4;
     memcpy(tramp + n, HOOK_ORIG, HOOK_LEN); n += HOOK_LEN;
     tramp[n++] = 0xE9;                                          /* jmp hook+13 */
@@ -1259,6 +1272,19 @@ static void tick(void) {
             int32_t f = g_freezeGv;
             wpm(g_hProc, g_readAddr + O_GV, &f, 4);
             gv = g_freezeGv;
+        }
+        /* 调试：钩子里存下的受击数据两字段（仅玩家自己格挡时记，变了才写一行） */
+        if (g_log && g_cave) {
+            uint64_t cv[3] = {0, 0, 0};
+            if (rpm(g_hProc, (uint64_t)(uintptr_t)g_cave, cv, sizeof(cv)) &&
+                cv[0] == g_base && cv[1] != g_lastAtk) {
+                g_lastAtk = cv[1];
+                fprintf(g_log, "#ATK,%lu,%d,%d,%llX\n", (unsigned long)now,
+                        (int32_t)(uint32_t)(cv[1] & 0xffffffffu),
+                        (int32_t)(uint32_t)(cv[1] >> 32),
+                        (unsigned long long)cv[2]);
+                fflush(g_log);
+            }
         }
         st_update(gv, wait, recov, cd98,
                   *(int32_t *)(g_blk + (0x6C60 - BASE_OFF)),
